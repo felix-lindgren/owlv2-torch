@@ -257,3 +257,111 @@ def test_add_example_uses_image_size_and_appends_mean_prototype(scene):
                                atol=5e-4, rtol=5e-4)
     assert len(positives) == 2
     assert flame.sampling_config["uncovered_positive"] == "mean"
+
+
+# Ignore regions: unlabelled or ambiguous objects, by predicted-box IoA.
+# Proposals 2-7 predict [26, 0, 29, 2], fully inside this region; 0, 1 and 8 lie outside it.
+IGNORE = torch.tensor([[25., 0., 30., 3.]])
+
+
+@pytest.mark.parametrize("ignore_boxes", [None, torch.empty(0, 4)])
+def test_no_ignore_boxes_preserve_original_indices_and_rng_stream(scene, ignore_boxes):
+    proposals, boxes, labels, _ = scene
+    old_rng, new_rng = (torch.Generator().manual_seed(23) for _ in range(2))
+    for _ in range(3):
+        expected = legacy_sample(proposals, boxes, labels, old_rng)
+        actual = sample_proposals(proposals, boxes, labels, 2, new_rng, hard_negatives=2, random_negatives=2,
+                                  ignore_boxes=ignore_boxes)
+        for old, new in zip(expected, actual):
+            for key in old:
+                assert torch.equal(old[key], new[key])
+            assert new["ignored_negatives"] == 0
+        assert torch.equal(old_rng.get_state(), new_rng.get_state())
+
+
+def test_ignored_proposals_are_no_negative_for_any_query_and_positives_stay(scene):
+    proposals, boxes, labels, _ = scene
+    baseline = sample_proposals(proposals, boxes, labels, 2, torch.Generator().manual_seed(7),
+                                hard_negatives=2, random_negatives=2)
+    ignored = sample_proposals(proposals, boxes, labels, 2, torch.Generator().manual_seed(7),
+                               hard_negatives=2, random_negatives=2, ignore_boxes=IGNORE)
+    inside = torch.arange(2, 8)
+    for c in range(2):
+        for key in ("negative_pool", "hard", "easy"):
+            assert not bool(torch.isin(ignored[c][key], inside).any())
+        assert torch.equal(ignored[c]["positive"], baseline[c]["positive"])
+        assert ignored[c]["ignored_negatives"] == int(torch.isin(baseline[c]["negative_pool"], inside).sum())
+    # Class 1 has no objects, so only the three proposals outside the region remain negatives.
+    assert ignored[1]["negative_pool"].tolist() == [0, 1, 8]
+
+
+def test_ignore_uses_the_share_of_the_predicted_box_inside_a_region(scene):
+    proposals, boxes, labels, _ = scene
+    # [26, 0, 29, 2] has 2/3 of its area inside [27, 0, 31, 3]: ignored at IoA 0.5, kept at 0.7.
+    region = torch.tensor([[27., 0., 31., 3.]])
+    for ioa, expected in ((0.5, 6), (0.7, 0)):
+        states = sample_proposals(proposals, boxes, labels, 2, torch.Generator().manual_seed(7),
+                                  hard_negatives=2, random_negatives=2, ignore_boxes=region, ignore_ioa=ioa)
+        assert states[1]["ignored_negatives"] == expected
+    # A proposal covering a small region has low IoA and stays a negative.
+    tiny = torch.tensor([[27., 0., 27.5, 0.5]])
+    states = sample_proposals(proposals, boxes, labels, 2, torch.Generator().manual_seed(7),
+                              hard_negatives=2, random_negatives=2, ignore_boxes=tiny)
+    assert states[1]["ignored_negatives"] == 0
+
+
+def test_ignore_preserves_rng_and_eligible_random_anchors(scene):
+    proposals, boxes, labels, _ = scene
+    baseline_rng, ignore_rng = (torch.Generator().manual_seed(41) for _ in range(2))
+    for _ in range(3):
+        baseline = sample_proposals(proposals, boxes, labels, 2, baseline_rng, hard_negatives=2, random_negatives=2)
+        ignored = sample_proposals(proposals, boxes, labels, 2, ignore_rng, hard_negatives=2, random_negatives=2,
+                                   ignore_boxes=IGNORE)
+        assert torch.equal(baseline_rng.get_state(), ignore_rng.get_state())
+        for old, new in zip(baseline, ignored):
+            eligible = new["negative_pool"][~torch.isin(new["negative_pool"], new["hard"])]
+            retained = old["easy"][torch.isin(old["easy"], eligible)]
+            assert bool(torch.isin(retained, new["easy"]).all())
+            assert new["unnecessary_random_negative_changes"] == 0
+
+
+def test_invalid_ignore_ioa_raises(scene):
+    proposals, boxes, labels, _ = scene
+    for ioa in (0, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="ignore_ioa"):
+            sample_proposals(proposals, boxes, labels, 2, torch.Generator(), ignore_boxes=IGNORE, ignore_ioa=ioa)
+    with pytest.raises(ValueError, match="ignore boxes"):
+        bare_flame().fit_support([(proposals, boxes, labels, None, IGNORE, "extra")])
+
+
+def test_fit_support_keeps_ignored_proposals_out_through_mining(scene):
+    proposals, boxes, labels, _ = scene
+    flame = bare_flame()
+    banks = []
+    flame.fit = lambda: banks.append([[(x.clone(), y.clone()) for x, y in rows] for rows in flame.examples])
+    # Make the ignored rows the hardest candidates on every mining pass.
+    flame.scores = lambda features, logits, objectness: torch.isin(torch.arange(9), torch.arange(2, 8)).float()[
+        :, None].expand(-1, 2)
+    flame.fit_support([(proposals, boxes, labels, None, IGNORE)], mining_rounds=2,
+                      hard_negatives=2, random_negatives=2)
+    assert len(banks) == 3
+    for bank in banks:
+        for c in range(2):
+            negatives = torch.cat([x for x, y in bank[c] if bool((y == 0).all())])
+            for row in proposals[0][2:8].half():
+                assert not bool((negatives == row).all(1).any())
+    assert flame.sampling_stats["ignored_negatives"][1] == 6
+    assert flame.sampling_config["ignore_ioa"] == 0.5
+
+
+def test_add_example_passes_ignore_boxes(scene):
+    proposals, boxes, labels, _ = scene
+    flame = bare_flame()
+    flame.select_features = lambda embeds, visual: embeds
+    flame.proposal_features = lambda images: iter([(proposals[0], proposals[0], *proposals[1:])])
+    flame.add_example(Image.new("RGB", (30, 30)), boxes, labels, hard_negatives=2, random_negatives=2,
+                      ignore_boxes=IGNORE)
+    negatives = torch.cat([x for x, y in flame.examples[1] if bool((y == 0).all())])
+    assert len(negatives) == 3  # only proposals 0, 1 and 8 remain for class 1
+    for row in proposals[0][2:8].half():
+        assert not bool((negatives == row).all(1).any())

@@ -224,7 +224,7 @@ class Flame:
 
     def add_example(self, image, boxes, labels=None, *, hard_negatives: int = 50, random_negatives: int = 50,
                     max_positives_per_object: int | None = None,
-                    uncovered_positive=None, exclude_own_negatives=False):
+                    uncovered_positive=None, exclude_own_negatives=False, ignore_boxes=None, ignore_ioa=0.5):
         """Learn from one image whose ``boxes`` cover every instance of every query in it.
 
         ``labels`` gives each box's query index (default: all 0). An image with no
@@ -241,6 +241,9 @@ class Flame:
         Fallback positive/prototype source cells cannot also be negatives.
         Spatial options preserve the baseline random order and replace only
         random anchors made ineligible by filtering or hard-negative selection.
+        ``ignore_boxes`` (xyxy pixels) mark unlabelled or ambiguous objects: a
+        proposal whose predicted box lies at least ``ignore_ioa`` inside one is
+        no negative for any query.
         Box refinement retains its own matched visual rows by default.
         """
         centers = None
@@ -252,11 +255,12 @@ class Flame:
                             hard_negatives=hard_negatives, random_negatives=random_negatives,
                             max_positives_per_object=max_positives_per_object, visual_feats=visual,
                             patch_centers=centers, uncovered_positive=uncovered_positive,
-                            exclude_own_negatives=exclude_own_negatives)
+                            exclude_own_negatives=exclude_own_negatives, ignore_boxes=ignore_boxes,
+                            ignore_ioa=ignore_ioa)
 
     def _add_proposals(self, proposals, boxes, labels=None, *, hard_negatives=50, random_negatives=50,
                        max_positives_per_object=None, visual_feats=None, patch_centers=None,
-                       uncovered_positive=None, exclude_own_negatives=False):
+                       uncovered_positive=None, exclude_own_negatives=False, ignore_boxes=None, ignore_ioa=0.5):
         """Add an example from cached proposals, using the same sampling as add_example."""
         from .flame_sampling import sample_proposals
 
@@ -264,7 +268,8 @@ class Flame:
                                   hard_negatives=hard_negatives, random_negatives=random_negatives,
                                   max_positives_per_object=max_positives_per_object,
                                   patch_centers=patch_centers, uncovered_positive=uncovered_positive,
-                                  exclude_own_negatives=exclude_own_negatives)
+                                  exclude_own_negatives=exclude_own_negatives, ignore_boxes=ignore_boxes,
+                                  ignore_ioa=ignore_ioa)
         for c, state in enumerate(states):
             self._append(c, proposals[0][state["positive"]], 1)
             self._append(c, state["prototypes"], 1)
@@ -272,7 +277,7 @@ class Flame:
         self.sampling_config = dict(hard_negatives=hard_negatives, random_negatives=random_negatives,
                                     max_positives_per_object=max_positives_per_object,
                                     uncovered_positive=uncovered_positive,
-                                    exclude_own_negatives=exclude_own_negatives)
+                                    exclude_own_negatives=exclude_own_negatives, ignore_ioa=ignore_ioa)
         if self.box_refinement and visual_feats is not None:
             from .flame_boxes import BoxRefiner
 
@@ -282,7 +287,7 @@ class Flame:
 
     def fit_support(self, support, *, max_positives_per_object=None, mining_rounds=0,
                     mining_nms=None, hard_negatives=50, random_negatives=50, seed=0,
-                    uncovered_positive=None, exclude_own_negatives=False):
+                    uncovered_positive=None, exclude_own_negatives=False, ignore_ioa=0.5):
         """Fit from cached ``(proposals, GT boxes xyxy, labels)`` records, optionally mining once.
 
         This rebuilds the training bank from the supplied full support pool.
@@ -293,6 +298,8 @@ class Flame:
         ``sampling_stats``.
         Spatial sampling options match :meth:`add_example` and require each
         record to include a fourth element, the original ``(height, width)``.
+        An optional fifth element holds the record's ``ignore_boxes`` (see
+        :meth:`add_example`); its fourth element may then be None.
 
         Full five-tensor :meth:`proposal_features` records also train the default
         box head. Four-tensor :meth:`proposals` records retain classifier-only
@@ -302,10 +309,11 @@ class Flame:
 
         classification_support, boxed_support = [], []
         for record in support:
-            if len(record) not in (3, 4):
-                raise ValueError("Support records must contain proposals, boxes, labels and optional (height, width)")
+            if len(record) not in (3, 4, 5):
+                raise ValueError("Support records must contain proposals, boxes, labels and optional "
+                                 "(height, width) and ignore boxes")
             proposals, boxes, labels = record[:3]
-            if (uncovered_positive is not None or exclude_own_negatives) and (len(record) != 4 or record[3] is None):
+            if (uncovered_positive is not None or exclude_own_negatives) and (len(record) < 4 or record[3] is None):
                 raise ValueError("Spatial sampling requires (height, width) in every support record")
             if len(proposals) == 5:
                 embeds, visual, logits, objectness, original_boxes = proposals
@@ -324,7 +332,8 @@ class Flame:
         return fit_support(self, classification_support, max_positives_per_object=max_positives_per_object,
                            mining_rounds=mining_rounds, mining_nms=mining_nms,
                            hard_negatives=hard_negatives, random_negatives=random_negatives, seed=seed,
-                           uncovered_positive=uncovered_positive, exclude_own_negatives=exclude_own_negatives)
+                           uncovered_positive=uncovered_positive, exclude_own_negatives=exclude_own_negatives,
+                           ignore_ioa=ignore_ioa)
 
     def suggest(self, images, k: int = 30, *, per_image: int = 100) -> list[Candidate]:
         """Pick ``k`` proposals per query worth asking about, from unlabelled ``images``.

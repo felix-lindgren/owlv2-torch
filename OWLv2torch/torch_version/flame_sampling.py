@@ -44,6 +44,22 @@ def _validate_patch_options(count, patch_centers, uncovered_positive, exclude_ow
     return centers
 
 
+def _ignored(props, ignore_boxes, ignore_ioa):
+    """Proposals whose predicted box lies mostly (IoA >= ``ignore_ioa``) inside any ignore box, or None."""
+    if not isinstance(ignore_ioa, (int, float)) or not math.isfinite(ignore_ioa) or not 0 < ignore_ioa <= 1:
+        raise ValueError("ignore_ioa must be in (0, 1]")
+    if ignore_boxes is None:
+        return None
+    regions = torch.as_tensor(ignore_boxes, dtype=torch.float32, device=props.device).reshape(-1, 4)
+    if not len(regions):
+        return None
+    lt = torch.maximum(props[:, None, :2], regions[None, :, :2])
+    rb = torch.minimum(props[:, None, 2:], regions[None, :, 2:])
+    inter = (rb - lt).clamp_min(0).prod(-1)
+    area = (props[:, 2:] - props[:, :2]).clamp_min(0).prod(-1)
+    return (inter / area.clamp_min(1e-6)[:, None]).max(1).values >= ignore_ioa
+
+
 def _inside_boxes(centers, boxes):
     # Half-open bounds keep cell centres on an image's right/bottom edge in
     # padding, and assign a shared edge consistently to just one side.
@@ -77,7 +93,8 @@ def _cap_positives(features, overlap, matched, cap):
 @torch.inference_mode()
 def sample_proposals(proposals, boxes, labels, classes, rng, *, hard_negatives=50,
                      random_negatives=50, max_positives_per_object=None,
-                     patch_centers=None, uncovered_positive=None, exclude_own_negatives=False):
+                     patch_centers=None, uncovered_positive=None, exclude_own_negatives=False,
+                     ignore_boxes=None, ignore_ioa=0.5):
     """Return indices and optional prototype rows per query.
 
     Spatial options require the full square grid's cell centres in box pixels.
@@ -87,6 +104,11 @@ def sample_proposals(proposals, boxes, labels, classes, rng, *, hard_negatives=5
     rows are excluded from negatives. Random priorities come from the original
     unfiltered pool, keeping draws paired across spatial options. Defaults
     retain the original sampler, including its RNG stream.
+
+    ``ignore_boxes`` are regions with unlabelled or ambiguous objects (e.g.
+    KITTI DontCare). A proposal whose predicted box lies at least
+    ``ignore_ioa`` inside one is no negative for any query; positives are
+    unaffected. Filtering keeps random draws paired, as for spatial options.
     """
     _validate_counts(hard_negatives, random_negatives, max_positives_per_object)
     features, logits, objectness, props = proposals
@@ -100,6 +122,7 @@ def sample_proposals(proposals, boxes, labels, classes, rng, *, hard_negatives=5
     if bool(((labels < 0) | (labels >= classes)).any()):
         raise ValueError("Support labels must index the queries")
     scores = torch.sigmoid(logits) * torch.sigmoid(objectness)[:, None]
+    ignored = _ignored(props, ignore_boxes, ignore_ioa)
     states = []
     for c in range(classes):
         own = boxes[labels == c]
@@ -150,11 +173,15 @@ def sample_proposals(proposals, boxes, labels, classes, rng, *, hard_negatives=5
         if exclude_own_negatives:
             excluded = int((negative_mask & inside.any(1)).sum())
             negative_mask &= ~inside.any(1)
+        ignored_negatives = 0
+        if ignored is not None:
+            ignored_negatives = int((negative_mask & ignored).sum())
+            negative_mask &= ~ignored
         protected = (torch.cat(positive_sources).unique() if positive_sources
                      else torch.empty(0, dtype=torch.long, device=props.device))
         source_excluded = int(negative_mask[protected].sum())
         negative_mask[protected] = False
-        if excluded or source_excluded:
+        if excluded or source_excluded or ignored_negatives:
             negative = negative_mask.nonzero()[:, 0]
             hard = negative[scores[negative, c].argsort(descending=True)[:hard_negatives]]
             random_eligible = negative_mask.clone()
@@ -171,7 +198,8 @@ def sample_proposals(proposals, boxes, labels, classes, rng, *, hard_negatives=5
             changed_hard = changed_easy = unnecessary_changes = 0
         states.append(dict(positive=positive, negative_pool=negative, hard=hard, easy=easy,
                            prototypes=prototypes, uncovered_objects=int(uncovered.sum()),
-                           excluded_negatives=excluded, positive_sources=protected,
+                           excluded_negatives=excluded, ignored_negatives=ignored_negatives,
+                           positive_sources=protected,
                            source_excluded_negatives=source_excluded,
                            changed_initial_hard_negatives=changed_hard,
                            changed_random_negatives=changed_easy,
@@ -208,11 +236,11 @@ def _populate(flame, support, selections):
 
 def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=0,
                 mining_nms=None, hard_negatives=50, random_negatives=50, seed=0,
-                uncovered_positive=None, exclude_own_negatives=False):
+                uncovered_positive=None, exclude_own_negatives=False, ignore_ioa=0.5):
     """Fit from cached (proposals, xyxy ground-truth boxes, labels) records.
 
     Records may include a fourth element, (height, width), required by spatial
-    sampling options. A mining round replaces hard negatives while retaining
+    sampling options, and a fifth, the record's ignore boxes (fourth may be None). A mining round replaces hard negatives while retaining
     the original random anchors and selected positives, including prototypes.
     This keeps the training-bank budget fixed.
     Ground truth must cover every instance of every query in the support images.
@@ -229,19 +257,21 @@ def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=
     config = dict(max_positives_per_object=max_positives_per_object, mining_rounds=mining_rounds,
                   mining_nms=mining_nms, hard_negatives=hard_negatives,
                   random_negatives=random_negatives, seed=seed,
-                  uncovered_positive=uncovered_positive, exclude_own_negatives=exclude_own_negatives)
+                  uncovered_positive=uncovered_positive, exclude_own_negatives=exclude_own_negatives,
+                  ignore_ioa=ignore_ioa)
     rng = torch.Generator().manual_seed(seed)
     _synchronize(flame.device)
     start = time.perf_counter()
     selections = []
     with torch.inference_mode():
         for record in support:
-            if len(record) not in (3, 4):
-                raise ValueError("Support records must contain proposals, boxes, labels and optional (height, width)")
+            if len(record) not in (3, 4, 5):
+                raise ValueError("Support records must contain proposals, boxes, labels and optional "
+                                 "(height, width) and ignore boxes")
             proposals, boxes, labels = record[:3]
             centers = None
             if uncovered_positive is not None or exclude_own_negatives:
-                if len(record) != 4 or record[3] is None:
+                if len(record) < 4 or record[3] is None:
                     raise ValueError("Spatial sampling requires (height, width) in every support record")
                 centers = flame.patch_centers(*record[3])
             states = sample_proposals(tuple(t.to(flame.device) for t in proposals), boxes, labels,
@@ -249,7 +279,8 @@ def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=
                                       random_negatives=random_negatives,
                                       max_positives_per_object=max_positives_per_object,
                                       patch_centers=centers, uncovered_positive=uncovered_positive,
-                                      exclude_own_negatives=exclude_own_negatives)
+                                      exclude_own_negatives=exclude_own_negatives,
+                                      ignore_boxes=record[4] if len(record) == 5 else None, ignore_ioa=ignore_ioa)
             selections.append([{k: v.cpu() if torch.is_tensor(v) else v for k, v in s.items()} for s in states])
     _populate(flame, support, selections)
     _synchronize(flame.device)
@@ -260,7 +291,7 @@ def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=
                                     for c in range(len(flame.queries))]
     stats["positive_before"] = [sum(states[c]["positive_before"] for states in selections)
                                for c in range(len(flame.queries))]
-    for key in ("uncovered_objects", "excluded_negatives", "source_excluded_negatives",
+    for key in ("uncovered_objects", "excluded_negatives", "ignored_negatives", "source_excluded_negatives",
                 "changed_initial_hard_negatives", "changed_random_negatives", "unnecessary_random_negative_changes"):
         stats[key] = [sum(states[c][key] for states in selections) for c in range(len(flame.queries))]
     stats["random_negative_order"] = "baseline_pool_permutation"
