@@ -1,6 +1,7 @@
-"""Compare capped positives and post-fit hard-negative mining using Torch C-SVC.
+"""Compare FLAME proposal sampling options using Torch C-SVC.
 
 Reuse an existing cached feature benchmark's exact support/evaluation protocol.
+Alternatively, --protocol supplies a cache manifest without a previous control.
 Choose settings with --selection-output on development data, then use --configs
 for held-out evaluation. No additional image encoder passes are performed.
 """
@@ -34,12 +35,25 @@ def grid():
     return result
 
 
+def spatial_grid():
+    return [dict(name=name, config=dict(max_positives_per_object=None, mining_rounds=0,
+                                       mining_nms=None, uncovered_positive=positive,
+                                       exclude_own_negatives=exclude))
+            for name, positive, exclude in [("baseline", None, False), ("exclude", None, True),
+                                             ("best", "best", False), ("mean", "mean", False),
+                                             ("best_exclude", "best", True), ("mean_exclude", "mean", True)]]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--reference-results", type=Path, required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--reference-results", type=Path)
+    inputs.add_argument("--protocol", type=Path, help="Cached support/evaluation protocol JSON; no prior fit required")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--selection-output", type=Path)
     parser.add_argument("--configs", type=Path)
+    parser.add_argument("--sampling-suite", choices=("capped-mining", "spatial"), default="capped-mining",
+                        help="spatial compares baseline, exclude, best, mean and both positive/exclude combinations")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--svm-max-iter", type=int, default=300)
@@ -49,14 +63,17 @@ def main():
     args = parser.parse_args()
     if args.configs and args.selection_output:
         parser.error("Select on development data, then use --configs for held-out evaluation")
+    if args.sampling_suite == "spatial" and args.selection_output:
+        parser.error("The spatial suite uses six fixed configurations; omit --selection-output")
     torch.set_num_threads(8)
     torch.set_float32_matmul_precision("highest")
     device = torch.device(args.device)
-    reference = json.loads(args.reference_results.read_text())
-    protocol = reference["protocol"]
+    reference = json.loads(args.reference_results.read_text()) if args.reference_results else None
+    protocol = reference["protocol"] if reference else json.loads(args.protocol.read_text())
     if protocol["model"] != "owlv2-base":
         parser.error("This runner currently supports owlv2-base caches")
-    configurations = json.loads(args.configs.read_text())["configs"] if args.configs else grid()
+    configurations = (json.loads(args.configs.read_text())["configs"] if args.configs
+                      else spatial_grid() if args.sampling_suite == "spatial" else grid())
     if not any(entry["name"] == "baseline" for entry in configurations):
         configurations.insert(0, grid()[0])
     seeds = args.seeds or sorted(map(int, protocol["support_image_ids"]))
@@ -109,7 +126,8 @@ def main():
         anns = anns_by_image[image_id]
         boxes = [[x, y, x + w, y + h] for x, y, w, h in (a["bbox"] for a in anns)]
         labels = [to_query[a["category_id"]] for a in anns]
-        support_records[image_id] = (load(image_id, "support"), boxes, labels)
+        image = images[image_id]
+        support_records[image_id] = (load(image_id, "support"), boxes, labels, (image["height"], image["width"]))
 
     # Exclude one-off Triton compilation from repeated adaptation measurements.
     warm_rng = torch.Generator().manual_seed(20261029)
@@ -126,8 +144,12 @@ def main():
                             "svm_tol": args.svm_tol, "svm_cache_size_mb": args.svm_cache_size_mb,
                             "svm_working_set_size": args.svm_working_set_size,
                             "feature_sources": ["class"], "feature_source": "class", "visual_weights": [],
-                            "reference_results": str(args.reference_results),
+                            "reference_results": str(args.reference_results) if args.reference_results else None,
+                            "protocol_file": str(args.protocol) if args.protocol else None,
                             "fixed_configs": str(args.configs) if args.configs else None,
+                            "sampling_suite": args.sampling_suite,
+                            "random_negative_order": "baseline_pool_permutation",
+                            "mean_source_negatives": "exclude",
                             "evaluated_seeds": seeds, "warmup_seconds": warmup_seconds,
                             "hard_negatives": 50, "random_negatives": 50,
                             "mining_budget": "replace hard negatives; keep random anchors and positives"},
@@ -152,6 +174,8 @@ def main():
             synchronize(device)
             start = time.perf_counter()
             flame.fit_support(support, **config)
+            if any(flame.sampling_stats["unnecessary_random_negative_changes"]):
+                raise RuntimeError("Sampling replaced a random anchor that remained eligible")
             synchronize(device)
             adaptation_seconds = time.perf_counter() - start
             stages = [flame.sampling_stats["initial_fit"], *flame.sampling_stats["rounds"]]
@@ -180,7 +204,12 @@ def main():
                           sampling=flame.sampling_stats, all_fits_converged=True,
                           missing_classes=[names[c] for c, h in enumerate(flame.svms) if h is None],
                           metrics=result_metrics)
-            if entry["name"] == "baseline":
+            objects = flame.sampling_stats["objects"]
+            represented = flame.sampling_stats["represented_objects"]
+            result["coverage"] = sum(represented) / sum(objects) if sum(objects) else None
+            result["coverage_per_class"] = {name: count / total if total else None
+                                            for name, count, total in zip(names, represented, objects)}
+            if entry["name"] == "baseline" and reference is not None:
                 old = next(r for r in reference["runs"] if r["seed"] == seed and r["backend"] == "sklearn"
                            and r.get("ape_channels") is None and r.get("feature_source", "class") == "class")
                 if old["support_counts"] != flame.sampling_stats["initial_counts"]:

@@ -301,6 +301,15 @@ On the same 500-image DIOR subset, Torch-fit baseline/capping/mining/both reache
 remains optional. See the [sampling comparison](docs/flame-sampling-findings.md)
 for GPU timings, convergence checks and commands.
 
+Spatial support sampling is also available through `add_example()` and
+`fit_support()`: `uncovered_positive="best"` or `"mean"` adds one positive for
+each object without a tight proposal, and `exclude_own_negatives=True` removes
+cells inside that query's boxes from its negative pool. These remain disabled
+by default (`None` / `False`). Paired DIOR and VOC2012 comparisons improved
+support coverage but reduced mean mAP. See the
+[spatial sampling summary](docs/flame-spatial-sampling-summary.md) for results,
+limitations and reproduction commands.
+
 Cached support can train the default box head and classifiers together:
 
 ```python

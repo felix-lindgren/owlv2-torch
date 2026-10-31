@@ -1,4 +1,4 @@
-"""Instance-capped positives and fixed-budget hard-negative mining for FLAME."""
+"""Spatial sampling, capped positives and fixed-budget hard-negative mining for FLAME."""
 
 from __future__ import annotations
 
@@ -17,6 +17,38 @@ def _validate_counts(hard_negatives, random_negatives, max_positives_per_object)
         not isinstance(max_positives_per_object, int) or max_positives_per_object < 1
     ):
         raise ValueError("max_positives_per_object must be None or a positive integer")
+
+
+def _validate_patch_options(count, patch_centers, uncovered_positive, exclude_own_negatives, device):
+    if uncovered_positive not in (None, "best", "mean"):
+        raise ValueError("uncovered_positive must be None, 'best' or 'mean'")
+    if not isinstance(exclude_own_negatives, bool):
+        raise ValueError("exclude_own_negatives must be a boolean")
+    if patch_centers is None:
+        if uncovered_positive is not None or exclude_own_negatives:
+            raise ValueError("patch_centers is required for spatial sampling options")
+        return None
+    grid = math.isqrt(count)
+    if not grid or grid * grid != count:
+        raise ValueError("Spatial sampling requires a full square proposal grid")
+    centers = torch.as_tensor(patch_centers, dtype=torch.float32, device=device)
+    if centers.shape != (count, 2) or not bool(torch.isfinite(centers).all()):
+        raise ValueError(f"patch_centers must have shape ({count}, 2) with finite coordinates")
+    # Verify full row-major cell centres, rather than accepting a pruned grid
+    # that happens to have a square number of rows.
+    axis = (torch.arange(grid, device=device) + 0.5) * (2 * centers[0, 0])
+    yy, xx = torch.meshgrid(axis, axis, indexing="ij")
+    expected = torch.stack((xx.flatten(), yy.flatten()), dim=-1)
+    if centers[0, 0] <= 0 or not torch.allclose(centers, expected, rtol=1e-4, atol=1e-4):
+        raise ValueError("patch_centers must describe the full square grid in row-major order")
+    return centers
+
+
+def _inside_boxes(centers, boxes):
+    # Half-open bounds keep cell centres on an image's right/bottom edge in
+    # padding, and assign a shared edge consistently to just one side.
+    return ((centers[:, None] >= boxes[None, :, :2]).all(-1)
+            & (centers[:, None] < boxes[None, :, 2:]).all(-1))
 
 
 def _cap_positives(features, overlap, matched, cap):
@@ -44,10 +76,22 @@ def _cap_positives(features, overlap, matched, cap):
 
 @torch.inference_mode()
 def sample_proposals(proposals, boxes, labels, classes, rng, *, hard_negatives=50,
-                     random_negatives=50, max_positives_per_object=None):
-    """Return proposal indices per query; uncapped sampling matches original FLAME."""
+                     random_negatives=50, max_positives_per_object=None,
+                     patch_centers=None, uncovered_positive=None, exclude_own_negatives=False):
+    """Return indices and optional prototype rows per query.
+
+    Spatial options require the full square grid's cell centres in box pixels.
+    Uncovered objects have no proposal at IoU >= 0.7. Each gains its best inside
+    proposal or one L2-normalized mean feature; a box without inside centres
+    falls back to the cell containing its centre. Positive/prototype source
+    rows are excluded from negatives. Random priorities come from the original
+    unfiltered pool, keeping draws paired across spatial options. Defaults
+    retain the original sampler, including its RNG stream.
+    """
     _validate_counts(hard_negatives, random_negatives, max_positives_per_object)
     features, logits, objectness, props = proposals
+    centers = _validate_patch_options(len(props), patch_centers, uncovered_positive,
+                                      exclude_own_negatives, props.device)
     boxes = torch.as_tensor(boxes, dtype=torch.float32, device=props.device).reshape(-1, 4)
     labels = (torch.zeros(len(boxes), dtype=torch.long, device=props.device) if labels is None
               else torch.as_tensor(labels, device=props.device))
@@ -60,18 +104,80 @@ def sample_proposals(proposals, boxes, labels, classes, rng, *, hard_negatives=5
     for c in range(classes):
         own = boxes[labels == c]
         if len(own):
-            overlap, matched = box_iou(props, own).max(1)
+            ious = box_iou(props, own)
+            overlap, matched = ious.max(1)
+            uncovered = ~(ious >= 0.7).any(0)
         else:
             overlap = props.new_zeros(len(props))
             matched = torch.zeros(len(props), dtype=torch.long, device=props.device)
-        negative = (overlap < 0.3).nonzero()[:, 0]
-        hard = negative[scores[negative, c].argsort(descending=True)[:hard_negatives]]
-        rest = negative[~torch.isin(negative, hard)]
-        easy = rest[torch.randperm(len(rest), generator=rng)[:random_negatives].to(rest.device)]
+            uncovered = torch.empty(0, dtype=torch.bool, device=props.device)
         positive = _cap_positives(features, overlap, matched, max_positives_per_object)
+        represented = len(matched[positive].unique()) if len(positive) else 0
+        prototypes = features.new_empty((0, features.shape[-1]))
+        inside = _inside_boxes(centers, own) if centers is not None else None
+        extra_indices, extra_features, positive_sources = [], [], []
+        if uncovered_positive is not None:
+            grid = math.isqrt(len(props))
+            cell_size = 2 * centers[0, 0]
+            for object_id in uncovered.nonzero()[:, 0]:
+                candidates = inside[:, object_id].nonzero()[:, 0]
+                if not len(candidates):
+                    xy = ((own[object_id, :2] + own[object_id, 2:]) / (2 * cell_size)).floor().long()
+                    xy = xy.clamp(0, grid - 1)
+                    candidates = (xy[1] * grid + xy[0]).reshape(1)
+                if uncovered_positive == "best":
+                    selected = candidates[ious[candidates, object_id].argmax()].reshape(1)
+                    extra_indices.append(selected)
+                    positive_sources.append(selected)
+                else:
+                    extra_features.append(normalize(features[candidates].float().mean(0), dim=0))
+                    positive_sources.append(candidates)
+            if extra_indices:
+                positive = torch.cat((positive, *extra_indices))
+            if extra_features:
+                prototypes = torch.stack(extra_features)
+            represented += int(uncovered.sum())
+        negative_mask = overlap < 0.3
+        baseline_negative = negative_mask.nonzero()[:, 0]
+        baseline_hard = baseline_negative[scores[baseline_negative, c].argsort(descending=True)[:hard_negatives]]
+        baseline_rest = baseline_negative[~torch.isin(baseline_negative, baseline_hard)]
+        # Consume exactly the legacy RNG stream, regardless of spatial options.
+        # Filtering this complete order retains every still-eligible random
+        # anchor and fills vacancies without perturbing later classes/images.
+        baseline_order = baseline_rest[torch.randperm(len(baseline_rest), generator=rng).to(baseline_rest.device)]
+        baseline_easy = baseline_order[:random_negatives]
+        excluded = 0
+        if exclude_own_negatives:
+            excluded = int((negative_mask & inside.any(1)).sum())
+            negative_mask &= ~inside.any(1)
+        protected = (torch.cat(positive_sources).unique() if positive_sources
+                     else torch.empty(0, dtype=torch.long, device=props.device))
+        source_excluded = int(negative_mask[protected].sum())
+        negative_mask[protected] = False
+        if excluded or source_excluded:
+            negative = negative_mask.nonzero()[:, 0]
+            hard = negative[scores[negative, c].argsort(descending=True)[:hard_negatives]]
+            random_eligible = negative_mask.clone()
+            random_eligible[hard] = False
+            # Former hard negatives can become random-eligible when scores tie
+            # at the budget boundary. Put them after the baseline random order.
+            priority = torch.cat((baseline_order, baseline_hard))
+            easy = priority[random_eligible[priority]][:random_negatives]
+            changed_hard = int((~torch.isin(hard, baseline_hard)).sum())
+            changed_easy = int((~torch.isin(easy, baseline_easy)).sum())
+            unnecessary_changes = int((random_eligible[baseline_easy] & ~torch.isin(baseline_easy, easy)).sum())
+        else:
+            negative, hard, easy = baseline_negative, baseline_hard, baseline_easy
+            changed_hard = changed_easy = unnecessary_changes = 0
         states.append(dict(positive=positive, negative_pool=negative, hard=hard, easy=easy,
+                           prototypes=prototypes, uncovered_objects=int(uncovered.sum()),
+                           excluded_negatives=excluded, positive_sources=protected,
+                           source_excluded_negatives=source_excluded,
+                           changed_initial_hard_negatives=changed_hard,
+                           changed_random_negatives=changed_easy,
+                           unnecessary_random_negative_changes=unnecessary_changes,
                            positive_before=int((overlap >= 0.7).sum()), objects=len(own),
-                           represented_objects=len(matched[positive].unique()) if len(positive) else 0))
+                           represented_objects=represented))
     return states
 
 
@@ -90,20 +196,25 @@ def _counts(flame):
 
 def _populate(flame, support, selections):
     flame.examples = [[] for _ in flame.queries]
-    for (proposals, _, _), states in zip(support, selections):
+    for record, states in zip(support, selections):
+        proposals = record[0]
         features = proposals[0]
         for c, state in enumerate(states):
             flame._append(c, features[state["positive"].to(features.device)], 1)
+            flame._append(c, state["prototypes"], 1)
             negatives = torch.cat((state["hard"], state["easy"]))
             flame._append(c, features[negatives.to(features.device)], 0)
 
 
 def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=0,
-                mining_nms=None, hard_negatives=50, random_negatives=50, seed=0):
+                mining_nms=None, hard_negatives=50, random_negatives=50, seed=0,
+                uncovered_positive=None, exclude_own_negatives=False):
     """Fit from cached (proposals, xyxy ground-truth boxes, labels) records.
 
-    A mining round replaces hard negatives while retaining the original random
-    anchors and selected positives. This keeps the training-bank budget fixed.
+    Records may include a fourth element, (height, width), required by spatial
+    sampling options. A mining round replaces hard negatives while retaining
+    the original random anchors and selected positives, including prototypes.
+    This keeps the training-bank budget fixed.
     Ground truth must cover every instance of every query in the support images.
     The full support pool is caller-owned and is not saved in a checkpoint.
     """
@@ -117,17 +228,28 @@ def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=
         raise ValueError("At least one fully annotated support record is required")
     config = dict(max_positives_per_object=max_positives_per_object, mining_rounds=mining_rounds,
                   mining_nms=mining_nms, hard_negatives=hard_negatives,
-                  random_negatives=random_negatives, seed=seed)
+                  random_negatives=random_negatives, seed=seed,
+                  uncovered_positive=uncovered_positive, exclude_own_negatives=exclude_own_negatives)
     rng = torch.Generator().manual_seed(seed)
     _synchronize(flame.device)
     start = time.perf_counter()
     selections = []
     with torch.inference_mode():
-        for proposals, boxes, labels in support:
+        for record in support:
+            if len(record) not in (3, 4):
+                raise ValueError("Support records must contain proposals, boxes, labels and optional (height, width)")
+            proposals, boxes, labels = record[:3]
+            centers = None
+            if uncovered_positive is not None or exclude_own_negatives:
+                if len(record) != 4 or record[3] is None:
+                    raise ValueError("Spatial sampling requires (height, width) in every support record")
+                centers = flame.patch_centers(*record[3])
             states = sample_proposals(tuple(t.to(flame.device) for t in proposals), boxes, labels,
                                       len(flame.queries), rng, hard_negatives=hard_negatives,
                                       random_negatives=random_negatives,
-                                      max_positives_per_object=max_positives_per_object)
+                                      max_positives_per_object=max_positives_per_object,
+                                      patch_centers=centers, uncovered_positive=uncovered_positive,
+                                      exclude_own_negatives=exclude_own_negatives)
             selections.append([{k: v.cpu() if torch.is_tensor(v) else v for k, v in s.items()} for s in states])
     _populate(flame, support, selections)
     _synchronize(flame.device)
@@ -138,6 +260,11 @@ def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=
                                     for c in range(len(flame.queries))]
     stats["positive_before"] = [sum(states[c]["positive_before"] for states in selections)
                                for c in range(len(flame.queries))]
+    for key in ("uncovered_objects", "excluded_negatives", "source_excluded_negatives",
+                "changed_initial_hard_negatives", "changed_random_negatives", "unnecessary_random_negative_changes"):
+        stats[key] = [sum(states[c][key] for states in selections) for c in range(len(flame.queries))]
+    stats["random_negative_order"] = "baseline_pool_permutation"
+    stats["mean_source_negatives"] = "exclude"
 
     def fit_once():
         _synchronize(flame.device)
@@ -153,7 +280,8 @@ def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=
         start = time.perf_counter()
         changed, total, fallback = 0, 0, 0
         with torch.inference_mode():
-            for (proposals, _, _), states in zip(support, selections):
+            for record, states in zip(support, selections):
+                proposals = record[0]
                 features, logits, objectness, boxes = (t.to(flame.device) for t in proposals)
                 scores = flame.scores(features, logits, objectness)
                 for c, state in enumerate(states):
