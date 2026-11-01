@@ -51,6 +51,7 @@ class Flame:
         queries: str | Sequence[str],
         *,
         alpha: float = 8.0,
+        objectness_power: float = 1.0,
         svm_c: float = 1.0,
         batch_size: int = 8,
         svm_backend: str = "torch",
@@ -70,6 +71,12 @@ class Flame:
         box_refinement: bool = True,
     ):
         """``alpha`` weighs the SVM margin against the zero-shot logit; ``svm_c`` is C.
+
+        ``objectness_power`` raises OWLv2's objectness probability before it
+        multiplies the class probability: scores are ``sigmoid(logit + alpha *
+        margin) * sigmoid(objectness) ** objectness_power``. ``1`` is the
+        original product, ``0`` drops objectness, and values in between soften
+        its cap on the score.
 
         ``svm_backend`` is ``sklearn`` (CPU RBF SVC), ``torch`` (full-kernel
         C-SVC on the model's device), ``nystrom`` or ``rff``. The Torch C-SVC
@@ -101,6 +108,8 @@ class Flame:
         the head alongside the classifiers. Set it to ``False`` for original
         boxes. Yes/no-only support cannot train a box head.
         """
+        if not math.isfinite(objectness_power) or objectness_power < 0:
+            raise ValueError("objectness_power must be finite and non-negative")
         if svm_backend not in {"sklearn", "torch", "nystrom", "rff"}:
             raise ValueError(f"Unknown SVM backend: {svm_backend}")
         if n_components < 1 or svm_max_iter < 1 or not math.isfinite(svm_c) or svm_c <= 0:
@@ -120,6 +129,7 @@ class Flame:
         self.model = model.eval()
         self.queries = [queries] if isinstance(queries, str) else list(queries)
         self.alpha = alpha
+        self.objectness_power = float(objectness_power)
         self.svm_c = svm_c
         self.batch_size = batch_size
         self.svm_backend = svm_backend
@@ -544,8 +554,14 @@ class Flame:
                           if config["svm_weight"] else 0)
             if config["weight"]:
                 correction = correction + config["weight"] * self.refiner.margins(embeds)
-            return torch.sigmoid(logits + correction) * torch.sigmoid(objectness)[:, None]
-        return torch.sigmoid(logits + self.alpha * self.margins(embeds)) * torch.sigmoid(objectness)[:, None]
+            return torch.sigmoid(logits + correction) * self._objectness_weight(objectness)
+        return torch.sigmoid(logits + self.alpha * self.margins(embeds)) * self._objectness_weight(objectness)
+
+    def _objectness_weight(self, objectness):
+        """``sigmoid(objectness) ** objectness_power`` as a column to broadcast over classes."""
+        if self.objectness_power == 1:
+            return torch.sigmoid(objectness)[:, None]
+        return torch.sigmoid(objectness).pow(self.objectness_power)[:, None]
 
     def detect(self, images, threshold: float = 0.01, top_k: int = 100, nms: float | None = 0.5):
         """Return ``(boxes xyxy, scores, labels)`` for one image, or a list of them for a list.
@@ -563,7 +579,8 @@ class Flame:
 
     def save(self, path):
         """Save training banks, settings and the box head; :meth:`load` refits classifiers."""
-        torch.save({"queries": self.queries, "alpha": self.alpha, "svm_c": self.svm_c,
+        torch.save({"queries": self.queries, "alpha": self.alpha, "objectness_power": self.objectness_power,
+                    "svm_c": self.svm_c,
                     "svm_backend": self.svm_backend, "n_components": self.n_components,
                     "svm_max_iter": self.svm_max_iter, "svm_seed": self.svm_seed,
                     "svm_tol": self.svm_tol, "svm_cache_size_mb": self.svm_cache_size_mb,
@@ -589,7 +606,7 @@ class Flame:
                                               "svm_tol", "svm_cache_size_mb", "svm_working_set_size",
                                               "ape_channels", "ape_similarity_weight", "ape_source",
                                               "ape_normalize", "feature_source", "visual_weight",
-                                              "visual_normalize", "box_refinement")
+                                              "visual_normalize", "box_refinement", "objectness_power")
                    if key in state}
         # Files predating backend selection were fitted with sklearn.
         options.setdefault("svm_backend", "sklearn")
