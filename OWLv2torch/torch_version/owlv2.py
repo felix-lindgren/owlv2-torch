@@ -1,3 +1,5 @@
+import weakref
+from pathlib import Path
 import functools
 import math
 import warnings
@@ -276,8 +278,13 @@ class Attention(nn.Module):
         causal_attention_mask: Optional[torch.Tensor] = None,
         extra_states: Optional[torch.Tensor] = None,
         window=None,
+        lengths=None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        """Input shape: Batch x Time x Channel"""
+        """Input shape: Batch x Time x Channel
+
+        With ``lengths`` the input is one packed sequence ``[1, sum(lengths), C]``
+        holding several images' tokens back to back; each attends within its own span.
+        """
 
         bsz, tgt_len, _ = hidden_states.size()
         # project the hidden states to the query, key, and value states
@@ -295,7 +302,18 @@ class Attention(nn.Module):
             out = window_attention(query_states, key_states, value_states, grid, size, self.scale, registers)
             out = out.transpose(1, 2).reshape(bsz, tgt_len, self.embed_dim)
             return self.out_proj(out), None
-        
+        if lengths is not None:
+            spans, start = [], 0
+            for length in lengths:
+                stop = start + length
+                spans.append(torch.nn.functional.scaled_dot_product_attention(
+                    query_states[:, :, start:stop], key_states[:, :, start:stop],
+                    value_states[:, :, start:stop], scale=self.scale,
+                ))
+                start = stop
+            out = torch.cat(spans, dim=2).transpose(1, 2).reshape(bsz, tgt_len, self.embed_dim)
+            return self.out_proj(out), None
+
         # compute the attention weights
         sdpa_attn_output = torch.nn.functional.scaled_dot_product_attention(
             query_states,
@@ -327,7 +345,7 @@ class EncoderLayer(nn.Module):
         self.layer_norm2 = nn.LayerNorm(hidden_size, eps=1e-5)
 
 
-    def forward(self, x, mask=None, extra=None, window=None):
+    def forward(self, x, mask=None, extra=None, window=None, lengths=None):
         residual = x
         if window is not None:
             grid, size, num_registers = window
@@ -339,7 +357,7 @@ class EncoderLayer(nn.Module):
             window = (grid, size, registers)
         
         x = self.layer_norm1(x)
-        x, _ = self.self_attn(x, mask, None if extra is None else self.layer_norm1(extra), window)
+        x, _ = self.self_attn(x, mask, None if extra is None else self.layer_norm1(extra), window, lengths)
         x = x + residual
         
         residual = x
@@ -422,6 +440,47 @@ def unmerge_blocks(h, grid, info):
     return torch.cat([h[:, :1], patches], 1)
 
 
+# Zero-shot token scorers for the pretrained weights (OwlV2.load_token_scorer()).
+_WEIGHTS = Path(__file__).resolve().parent.parent / "weights"
+BUNDLED_TOKEN_SCORERS = {
+    "base": _WEIGHTS / "objectness_scorer_base_b4.pt",
+    "large": _WEIGHTS / "objectness_scorer_large_b8.pt",
+}
+
+# Compiled Encoder._run_tail per encoder; kept off the module so copies stay plain.
+_COMPILED_TAILS = weakref.WeakKeyDictionary()
+
+
+def select_tokens(priority, prune):
+    """Choose the patch tokens a pruned tower keeps, from ``[B, P]`` priorities.
+
+    With ``prune["threshold"]`` every image keeps the tokens above it, at least
+    ``min_keep`` (else ``keep``) of the full grid; otherwise all keep the top
+    ``keep``. Returns ``top`` ``[B, W]``, each image's kept indices in ascending
+    order, and ``valid`` ``[B, W]``, False where an image that keeps fewer than
+    the widest one is padded (None when every image keeps ``W``).
+    """
+    num_patches = priority.shape[1]
+    # Fractions are of the full square grid, so an input with its padding cropped
+    # off keeps the same token budget, capped at what it has.
+    budget = prune.get("full_tokens", num_patches)
+
+    def count(fraction):
+        return min(num_patches, max(1, round(fraction * budget)))
+
+    if prune.get("threshold") is None:
+        return priority.topk(count(prune["keep"]), dim=1).indices.sort(dim=1).values, None
+    floor = prune.get("min_keep")
+    floor = count(prune["keep"] if floor is None else floor)
+    need = (priority > prune["threshold"]).sum(1).clamp(floor, num_patches)
+    width = int(need.max())
+    order = priority.topk(width, dim=1).indices
+    valid = torch.arange(width, device=priority.device)[None] < need[:, None]
+    # Sorting puts each image's padding last, so ``valid`` still describes it.
+    top = torch.where(valid, order, num_patches).sort(dim=1).values.clamp_max(num_patches - 1)
+    return top, None if bool(valid.all()) else valid
+
+
 class Encoder(nn.Module):
     def __init__(self, hidden_size, num_layers, num_heads, mlp_dim, dropout):
         super().__init__()
@@ -443,10 +502,24 @@ class Encoder(nn.Module):
         # skips the frozen prefix of the tower.
         return x.requires_grad or any(p.requires_grad for p in layer.parameters())
 
-    def forward(self, x, mask=None, force=None):
+    def active_prune(self):
+        """The pruning settings in force, or None (never enabled, or switched off)."""
         prune = getattr(self, "prune", None)
+        return None if prune is None or prune.get("off") else prune
+
+    def forward(self, x, mask=None, force=None):
+        prune = self.active_prune()
         merge = getattr(self, "merge", None)
         extra = aux = merge_info = None
+        if (
+            prune is not None and prune.get("threshold") is not None and not self.training
+            and prune["mode"] == "drop" and merge is None and getattr(self, "window", None) is None
+        ):
+            # Indexed, not sliced: slicing a ModuleList registers modules, which
+            # bumps _parameter_generation and so recompiles a compiled encoder.
+            for index in range(prune["after"]):
+                x = self.layers[index](x, mask)
+            return self._forward_adaptive(x, mask, prune)
         for index, layer in enumerate(self.layers):
             if merge is not None and index == merge["after"]:
                 grid = math.isqrt(x.shape[1] - 1)
@@ -476,23 +549,15 @@ class Encoder(nn.Module):
         In ``kv`` mode the dropped tokens' current states are returned as
         ``extra``: later blocks still attend to them but never update them.
         """
-        scores = self.token_scorer(x[:, 1:]).squeeze(-1).float()
+        scores, priority = self._token_priority(x, force, prune)
         num_patches = scores.shape[1]
         # ``keep`` is a fraction of the full square grid, so an input with its padding
         # cropped off (fewer tokens) keeps the same token budget, capped at what it has.
         budget = prune.get("full_tokens", num_patches)
         keep = min(num_patches, max(1, round(prune["keep"] * budget)))
-        priority = scores.detach()
-        if force is not None:
-            priority = priority + force.float() * 1e4
-        registers = prune.get("registers", 0)
-        if registers:
-            # High-norm "register" tokens carry global context; never drop them.
-            reg = x[:, 1:].norm(dim=-1).topk(registers, dim=1).indices
-            priority = priority.scatter_add(1, reg, torch.full_like(reg, 1, dtype=priority.dtype) * 2e4)
-        if prune.get("threshold") is not None:
-            # Adaptive: every token whose score clears the threshold (registers too),
-            # as many as the neediest image of the batch has; ``keep`` is the floor.
+        if prune.get("threshold") is not None and not self.training:
+            # Adaptive where forward() cannot pack (kv mode, windows, merging): as many
+            # tokens as the neediest image of the batch has above the threshold.
             need = int((priority > prune["threshold"]).sum(1).max())
             keep = min(num_patches, max(keep, need))
         order = priority.argsort(dim=1, descending=True)
@@ -504,7 +569,68 @@ class Encoder(nn.Module):
         if prune["mode"] == "kv":
             rest = order[:, keep:] + 1
             extra = x.gather(1, rest.unsqueeze(-1).expand(-1, -1, width))
-        return kept, extra, (scores, top)
+        return kept, extra, (scores, top, None)
+
+    def _token_priority(self, x, force, prune):
+        """Scorer logits ``[B, P]`` and the priorities the kept tokens are chosen by."""
+        scores = self.token_scorer(x[:, 1:]).squeeze(-1).float()
+        priority = scores.detach()
+        if force is not None:
+            priority = priority + force.float() * 1e4
+        registers = prune.get("registers", 0)
+        if registers:
+            # High-norm "register" tokens carry global context; never drop them.
+            reg = x[:, 1:].norm(dim=-1).topk(registers, dim=1).indices
+            priority = priority.scatter_add(1, reg, torch.full_like(reg, 1, dtype=priority.dtype) * 2e4)
+        return scores, priority
+
+    def _run_tail(self, x, start: int):
+        for index in range(start, len(self.layers)):
+            x = self.layers[index](x)
+        return x
+
+    def _tail_runner(self):
+        """``_run_tail``, compiled for any token count if this encoder was compiled.
+
+        Reading the kept count syncs with the GPU, so the blocks after it cannot be
+        queued behind the earlier ones; run eagerly they are launch-bound.
+        """
+        if getattr(self, "_compiled_call_impl", None) is None:
+            return self._run_tail
+        compiled = _COMPILED_TAILS.get(self)
+        if compiled is None:
+            compiled = _COMPILED_TAILS[self] = torch.compile(self._run_tail, dynamic=True)
+        return compiled
+
+    # The kept count depends on the image, so the choice runs outside a compiled
+    # encoder: every new count would otherwise be a recompile.
+    @torch.compiler.disable
+    def _forward_adaptive(self, x, mask, prune):
+        """Blocks from ``prune["after"]`` on, each image on the tokens its scores ask for.
+
+        The images' kept tokens are packed into one sequence: everything but
+        attention is per token, and attention runs per image on its own span. So a
+        batch costs the sum of its images' keeps, not the largest one, and an
+        image's result does not depend on what it is batched with. Returns the
+        states padded to the widest image (zeros) and ``(scores, top, valid)``.
+        """
+        if mask is not None:
+            raise ValueError("An adaptive threshold does not combine with a key bias")
+        scores, priority = self._token_priority(x, None, prune)
+        top, valid = select_tokens(priority, prune)
+        batch, width = x.shape[0], x.shape[-1]
+        gather = torch.cat([torch.zeros_like(top[:, :1]), top + 1], dim=1)
+        x = x.gather(1, gather.unsqueeze(-1).expand(-1, -1, width))
+        if valid is None:
+            return self._tail_runner()(x, prune["after"]), (scores, top, None)
+        token_mask = torch.cat([torch.ones_like(valid[:, :1]), valid], dim=1)
+        lengths = token_mask.sum(1).tolist()
+        packed = x[token_mask].unsqueeze(0)
+        for index in range(prune["after"], len(self.layers)):
+            packed = self.layers[index](packed, lengths=lengths)
+        out = packed.new_zeros(batch, token_mask.shape[1], width)
+        out[token_mask] = packed[0]
+        return out, (scores, top, valid)
 
 class VisionTower(nn.Module):
     def __init__(self, hidden_size, patch_size, image_size, num_layers, num_heads, mlp_dim):
@@ -725,6 +851,9 @@ class OwlV2(nn.Module):
     def __init__(self, model_type="base"):
         super().__init__()
 
+        self.model_type = "base" if model_type == "base" else "large"
+        # Set by apply_checkpoint: the bundled token scorer is for the pretrained weights.
+        self.fine_tuned = False
         if model_type == "base":
             self.model_string = "google/owlv2-base-patch16-ensemble"
             project_dim=512
@@ -1184,12 +1313,13 @@ class OwlV2(nn.Module):
         # Detection needs dense vision states, not the pooled visual projection.
         # A smaller, non-square input is a padding-free crop (see padding_free_grid).
         grid = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
-        pruning = getattr(self.vision_model.encoder, "prune", None) is not None
+        pruning = self.vision_model.encoder.active_prune() is not None
+        valid = None
         if keep_idx is not None or pruning:
             # Predictions for the kept tokens only, in keep_idx order (slots token-major).
             _, vision_full = self.vision_model(pixel_values, keep_idx, prune_force, key_bias)
             if pruning:
-                keep_idx = self.vision_model.prune_aux[1]
+                _, keep_idx, valid = self.vision_model.prune_aux
             self.detection_token_index = (
                 self.full_grid_index(keep_idx, grid[1]) if self.point_slot_head is None else None
             )
@@ -1225,7 +1355,27 @@ class OwlV2(nn.Module):
         pred_boxes = self.box_head(image_feats)
         pred_boxes = torch.sigmoid(pred_boxes + box_bias)
 
+        if valid is not None:
+            pred_logits, objectness_logits = self.mask_padded_tokens(pred_logits, objectness_logits, valid)
+
         return pred_logits, objectness_logits, pred_boxes, class_embeds, (feature_map, text_features)
+
+    def mask_padded_tokens(self, pred_logits, objectness_logits, valid):
+        """Give the padding of an adaptively pruned batch the lowest score.
+
+        With a per-image threshold the images of a batch keep different numbers of
+        tokens; the outputs are padded to the widest. ``valid`` is ``[B, tokens]``.
+        """
+        if self.detection_token_index is not None:
+            self.detection_token_index = self.detection_token_index.masked_fill(~valid, -1)
+        slots = self.point_slot_grid ** 2
+        if slots > 1:
+            valid = valid.repeat_interleave(slots, dim=1)
+        low = torch.finfo(pred_logits.dtype).min
+        return (
+            pred_logits.masked_fill(~valid[..., None], low),
+            objectness_logits.masked_fill(~valid, torch.finfo(objectness_logits.dtype).min),
+        )
 
     def set_image_size(self, image_size: int) -> "OwlV2":
         """Run at another input size: resample the position grid (bicubic) and rebuild
@@ -1271,15 +1421,22 @@ class OwlV2(nn.Module):
         return self
 
     def enable_token_pruning(self, after: int, keep: float, mode: str = "drop", registers: int = 0,
-                             threshold: Optional[float] = None) -> "OwlV2":
+                             threshold: Optional[float] = None, min_keep: Optional[float] = None) -> "OwlV2":
         """From block ``after`` on, update only the top-scored ``keep`` of the patch tokens.
 
         A small MLP on the residual stream scores the tokens; detections come
         from the kept tokens only. ``keep`` is a fraction of the full grid.
-        With ``threshold``, every token scoring above it is kept too (``keep``
-        becomes the floor; a batch keeps as many as its neediest image).
+        With ``threshold``, evaluation instead keeps every token scoring above it,
+        per image, and at least ``min_keep`` of the grid (``keep`` when None);
+        training still uses ``keep``. The outputs of a batch are then padded to
+        its widest image, with the lowest score in the padding.
         ``mode="kv"`` lets the dropped tokens' frozen states still serve as
         keys/values in the later blocks.
+
+        The scorer starts untrained: train it with the model
+        (``train_text.py --prune-after``), or use :meth:`from_checkpoint` or
+        :meth:`load_token_scorer` for a trained one. :meth:`set_token_pruning`
+        changes the keep afterwards.
         """
         if mode not in ("drop", "kv"):
             raise ValueError(f"mode must be drop or kv, got {mode!r}")
@@ -1291,20 +1448,136 @@ class OwlV2(nn.Module):
         ).to(device=device, dtype=dtype)
         encoder.prune = {
             "after": after, "keep": keep, "mode": mode, "registers": registers,
-            "threshold": threshold, "full_tokens": self.sqrt_num_patches ** 2,
+            "threshold": threshold, "min_keep": min_keep, "full_tokens": self.sqrt_num_patches ** 2,
         }
         return self
 
-    def load_token_scorer(self, path, keep: Optional[float] = None, threshold: Optional[float] = None,
+    @property
+    def token_pruning(self) -> Optional[dict]:
+        """The token pruning in force (a copy), or None when every token runs."""
+        prune = self.vision_model.encoder.active_prune()
+        return None if prune is None else dict(prune)
+
+    def set_token_pruning(self, threshold: Optional[float] = None, keep: Optional[float] = None,
+                          min_keep: float = 0.02, registers: Optional[int] = None,
+                          enabled: bool = True) -> "OwlV2":
+        """Choose how a model with a trained token scorer prunes at inference.
+
+        - ``threshold``: adaptive. Each image keeps the tokens whose scorer logit
+          clears it, and at least ``min_keep`` of the grid. Lower keeps more. The
+          scale belongs to the scorer: the zero-shot objectness scorers sit near
+          -6 (-7 held COCO mAP, -6.5 cost 0.002), a scorer trained with the model
+          on AI-TOD held its AP at -4.
+        - ``keep``: every image keeps this fraction of the full grid.
+        - ``enabled=False``: run every token; the scorer stays loaded.
+
+        With neither ``threshold`` nor ``keep`` the current choice stands. Needs
+        :meth:`from_checkpoint`, :meth:`load_token_scorer` or
+        :meth:`enable_token_pruning` first.
+        """
+        prune = getattr(self.vision_model.encoder, "prune", None)
+        if prune is None:
+            raise RuntimeError(
+                "This model has no token scorer; load one with from_checkpoint() or load_token_scorer()"
+            )
+        if threshold is not None and keep is not None:
+            raise ValueError("Give a threshold (adaptive keep) or a keep (fixed), not both")
+        if threshold is not None:
+            prune.update(threshold=threshold, min_keep=min_keep)
+        elif keep is not None:
+            prune.update(keep=keep, threshold=None)
+        if registers is not None:
+            prune["registers"] = registers
+        prune["off"] = not enabled
+        return self
+
+    @classmethod
+    def from_checkpoint(cls, path, **kwargs) -> "OwlV2":
+        """Build the model a ``train_text.py`` checkpoint was trained as, ready for inference.
+
+        Restores the input size, point slots, token pruning (with its trained
+        scorer) and the weights, with LoRA adapters merged into plain layers.
+        ``class_names`` and ``evaluation_prompts`` are set from the checkpoint.
+        Pruning starts as it was evaluated in training; :meth:`set_token_pruning`
+        changes it. ``kwargs`` go to the constructor.
+        """
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        model = cls(model_type=checkpoint.get("model_type", "base"), **kwargs)
+        return model.apply_checkpoint(checkpoint).eval()
+
+    def apply_checkpoint(self, checkpoint: dict) -> "OwlV2":
+        """Turn this pretrained model into the one ``checkpoint`` holds; see :meth:`from_checkpoint`."""
+        config = checkpoint.get("config") or {}
+        encoder = self.vision_model.encoder
+        if config.get("drop_vision_layers"):
+            dropped = set(config["drop_vision_layers"])
+            encoder.layers = nn.ModuleList(
+                layer for index, layer in enumerate(encoder.layers) if index not in dropped
+            )
+        image_size = config.get("image_size")
+        if image_size is not None and image_size != self.image_size:
+            self.set_image_size(image_size)
+        slot_grid = checkpoint.get("point_slot_grid", 1)
+        if slot_grid > 1 and self.point_slot_head is None:
+            self.enable_point_slots(slot_grid)
+        if config.get("window_layers"):
+            self.enable_window_attention(
+                config["window_layers"], config.get("window_size", 15), config.get("window_registers", 16)
+            )
+        if config.get("merge_after") is not None:
+            self.enable_token_merging(
+                config["merge_after"], config.get("merge_frac", 0.5), not config.get("merge_noprop", False)
+            )
+        if config.get("prune_after") is not None:
+            self.enable_token_pruning(
+                config["prune_after"], config.get("prune_keep", 0.25), config.get("prune_mode", "drop"),
+                config.get("prune_registers", 0), threshold=config.get("prune_threshold"),
+                min_keep=config.get("prune_min_keep"),
+            )
+
+        self.fine_tuned = True
+        state = dict(checkpoint["model_state_dict"])
+        lora = checkpoint.get("vision_lora") or checkpoint.get("merged_vision_lora") or {}
+        own = self.state_dict()
+        for key in [key for key in state if ".lora_A." in key]:
+            # W + (alpha / rank) * B A, as PEFT merges it.
+            prefix, adapter = key.split(".lora_A.")
+            down, up = state.pop(key).float(), state.pop(f"{prefix}.lora_B.{adapter}").float()
+            base = state.pop(f"{prefix}.base_layer.weight", own[f"{prefix}.weight"])
+            delta = (lora["alpha"] / lora["rank"]) * (up @ down)
+            state[f"{prefix}.weight"] = base + delta.to(base)
+        state = {key.replace(".base_layer.", "."): value for key, value in state.items()}
+        incompatible = self.load_state_dict(state, strict=False)
+        if incompatible.unexpected_keys:
+            raise RuntimeError(f"Unexpected checkpoint keys: {incompatible.unexpected_keys}")
+        self.class_names = checkpoint.get("class_names")
+        self.evaluation_prompts = checkpoint.get("evaluation_prompts")
+        return self
+
+    def load_token_scorer(self, path=None, keep: Optional[float] = None, threshold: Optional[float] = None,
                           registers: Optional[int] = None) -> "OwlV2":
         """Prune with a scorer saved by ``tools/arch_speedup/distill_scorer.py``.
 
         Such a scorer is distilled from this model's own objectness on unlabelled
         images, so the tower weights stay the original ones. ``keep``,
         ``threshold`` and ``registers`` override the values stored with it.
+
+        Without ``path`` the scorer shipped with the package is used. It belongs
+        to the pretrained weights only: a fine-tuned model needs a scorer trained
+        or distilled for it (``from_checkpoint`` restores one saved with the
+        checkpoint).
         """
+        if path is None:
+            if self.fine_tuned:
+                raise RuntimeError(
+                    "The bundled token scorer was distilled from the pretrained weights; "
+                    "this model was loaded from a fine-tuned checkpoint and needs its own"
+                )
+            path = BUNDLED_TOKEN_SCORERS[self.model_type]
         saved = torch.load(path, map_location="cpu", weights_only=True)
         config = saved["config"]
+        if config.get("model_type", "base") != self.model_type:
+            raise ValueError(f"{path} is a scorer for OWLv2-{config.get('model_type', 'base')}, not {self.model_type}")
         self.enable_token_pruning(
             config["after"],
             config["keep"] if keep is None else keep,

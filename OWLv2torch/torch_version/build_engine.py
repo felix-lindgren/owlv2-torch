@@ -117,6 +117,65 @@ def build_detector_engine(
     return trt.Runtime(logger).deserialize_cuda_engine(engine_bytes)
 
 
+def build_profile_engine(onnx_file_path: str, engine_file_path: str, shapes: dict,
+                         workspace_gb: int = DEFAULT_WORKSPACE_GB):
+    """Engine with one optimization profile; ``shapes`` maps each input to ``(min, opt, max)``."""
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    config = builder.create_builder_config()
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gb * (1 << 30))
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    parser = trt.OnnxParser(network, logger)
+    if not parser.parse_from_file(str(onnx_file_path)):
+        for error in range(parser.num_errors):
+            print(parser.get_error(error))
+        return None
+    profile = builder.create_optimization_profile()
+    for name, (lo, opt, hi) in shapes.items():
+        profile.set_shape(name, lo, opt, hi)
+    config.add_optimization_profile(profile)
+    engine_bytes = builder.build_serialized_network(network, config)
+    if engine_bytes is None:
+        return None
+    with open(engine_file_path, "wb") as f:
+        f.write(engine_bytes)
+    return trt.Runtime(logger).deserialize_cuda_engine(engine_bytes)
+
+
+def build_pruned_detector_engines(
+    front_onnx: str,
+    back_onnx: str,
+    front_engine: str,
+    back_engine: str,
+    image_size: int = 960,
+    patch_size: int = 16,
+    vision_dim: int = 768,
+    text_dim: int = 512,
+    opt_keep: float = 0.25,
+    max_batch: int = DEFAULT_MAX_BATCH,
+    opt_queries: int = DEFAULT_OPT_QUERIES,
+    max_queries: int = 1024,
+    workspace_gb: int = DEFAULT_WORKSPACE_GB,
+):
+    """Engines for ``export.export_pruned_detector_parts``.
+
+    The back engine is tuned for one image keeping ``opt_keep`` of the grid:
+    adaptively pruned batches run it per image.
+    """
+    tokens = (image_size // patch_size) ** 2
+    opt_tokens = max(1, round(opt_keep * tokens))
+    front = build_profile_engine(front_onnx, front_engine, {
+        "image": ((1, 3, patch_size, patch_size), (1, 3, image_size, image_size),
+                  (max_batch, 3, image_size, image_size)),
+    }, workspace_gb)
+    back = build_profile_engine(back_onnx, back_engine, {
+        "tokens": ((1, 2, vision_dim), (1, 1 + opt_tokens, vision_dim), (max_batch, 1 + tokens, vision_dim)),
+        "token_index": ((1, 1), (1, opt_tokens), (max_batch, tokens)),
+        QUERY_INPUT: ((1, text_dim), (opt_queries, text_dim), (max_queries, text_dim)),
+    }, workspace_gb)
+    return front, back
+
+
 def _parse_args():
     p = argparse.ArgumentParser(description="Build an OWLv2 TRT engine (vision tower or heads).")
     p.add_argument("--onnx", default="owlv2_vis_base.onnx")

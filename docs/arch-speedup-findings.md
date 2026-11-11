@@ -196,7 +196,18 @@ below is the clean speed comparison. E2b and E2c trained on the 3060 (AP only).
    the remaining blocks and produce no detections. Training with pruning does
    not hurt the full model (all-token AP 0.8064 / 0.8033 / 0.8037 for blocks 6
    / 4 / 3). At test time the keep is free to choose.
-2. **The keep must be per image.** Fixed ratios fail on the dense images first.
+2. **Correction, 2026-11-11.** The adaptive rows in this document were scored with
+   every image of a batch keeping as many tokens as its densest one (the
+   "B=8 max" share) but costed at the mean share, so they overstate the
+   trade-off. With a true per-image keep (now the only behaviour): block 4 at
+   960 px scores 0.7984 at -3 (21% kept), 0.8031 at -4 (32%), 0.8040 at -5
+   (43%); 1120 px block 3 scores 0.8096 / 0.8192 / 0.8214 at -3 / -4 / -5,
+   against 0.8209 with all tokens. Measured at B=1: compiled torch 13.4 ms
+   unpruned, 8.6 at -4, 7.5 at a fixed 40% (0.8032); TensorRT 10.9, 5.7 and
+   6.0. So the gain at the reference AP is 1.6-1.8x in torch and 1.9x in
+   TensorRT, not 2.1-2.45x, and a fixed 40% is as good as a threshold in
+   torch.
+   **The keep must be per image.** Fixed ratios fail on the dense images first.
    The adaptive threshold keeps every token whose scorer logit clears it, plus
    the registers, with a 2% floor. Each image then gets what it needs: at block
    6, threshold −2 keeps 11% on average and 29% for the densest image in a batch

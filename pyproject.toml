@@ -68,6 +68,9 @@ tensorrt = { index = "nvidia" }
 [tool.setuptools_scm]
 write_to = "OWLv2torch/_version.py"
 
+[tool.setuptools.package-data]
+OWLv2torch = ["weights/*.pt"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["OWLv2torch*"]

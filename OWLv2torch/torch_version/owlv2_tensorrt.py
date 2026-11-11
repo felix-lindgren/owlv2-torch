@@ -18,6 +18,9 @@ checkpoint only needs the (seconds-long) heads rebuild, not the vision tower.
 Both are fixed to the square input; cropped inputs (``set_preprocessing``
 ``pad_drop``/``long_side``) and pruned towers run on a third, padding-free
 engine holding tower and heads together (``export.PaddingFreeDetector``).
+A tower pruned with a per-image threshold, or one with point slots, runs as two
+engines instead, split at the prune block, with the token choice between them
+in torch (``export.PrunedDetectorFront`` / ``PrunedDetectorBack``).
 """
 
 import argparse
@@ -29,7 +32,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from OWLv2torch.torch_version.owlv2 import OwlV2
+from OWLv2torch.torch_version.owlv2 import OwlV2, select_tokens
 from EzLogger import Timer
 
 try:
@@ -177,6 +180,10 @@ class PaddingFreeDetectorTRT:
         return self.runner(image=pixel_values.float(), query_embeds=query_embeds.float())
 
 
+def _fingerprints_match(current, saved) -> bool:
+    return len(current) == len(saved) and bool(np.allclose(current, saved, rtol=1e-6, atol=1e-6))
+
+
 def _onnx_has_fp16_weights(path: Path) -> bool:
     import onnx
 
@@ -193,13 +200,18 @@ class OwlV2TRT(OwlV2):
     loaded), detection falls back to the torch heads with a warning until
     :meth:`build_trt_heads` rebuilds the engine from the current weights.
 
-    Inputs with their padding cropped off and towers pruned by
-    :meth:`load_token_scorer` use the padding-free engine instead, under the same
-    conditions. :meth:`set_preprocessing` and :meth:`load_token_scorer` build it
-    when missing; there is one per pruning setting, next to the vision engine
-    unless ``detector_engine_path`` says otherwise. It returns no ``class_embeds``
-    or feature map (None in their places); ``detection_token_index`` maps its
-    tokens to the full grid.
+    Inputs with their padding cropped off and pruned towers
+    (:meth:`load_token_scorer`, :meth:`from_checkpoint`) use the padding-free
+    engine instead, under the same conditions. :meth:`set_preprocessing`,
+    :meth:`load_token_scorer` and :meth:`set_token_pruning` build it when
+    missing, next to the vision engine unless ``detector_engine_path`` says
+    otherwise. Each fixed keep is its own engine; an adaptive threshold (and any
+    pruned tower with point slots) uses one front/back pair that serves every
+    threshold and keep. They return no ``class_embeds`` or feature map (None in
+    their places); ``detection_token_index`` maps the tokens to the full grid.
+
+    :meth:`from_checkpoint` is the short way to a fine-tuned model: it keeps the
+    checkpoint's engines in their own directory and builds the ones it needs.
     """
 
     def __init__(
@@ -308,13 +320,16 @@ class OwlV2TRT(OwlV2):
     def _ensure_artifacts(self):
         from OWLv2torch.torch_version.export import export_detection_heads, export_vision_tower
 
-        self._ensure_engine(
+        if self._ensure_engine(
             self.onnx_path,
             self.engine_path,
             lambda path: export_vision_tower(self.vision_model, path, self.image_size, fp16=self.fp16),
             "vision",
-        )
-        if self.use_trt_heads:
+        ):
+            self._vision_fingerprint_path().write_text(
+                json.dumps({"fingerprint": self._vision_fingerprint()})
+            )
+        if self.use_trt_heads and self.point_slot_head is None:
             # Only a fresh export is known to hold the current head weights; an
             # engine built from a pre-existing ONNX gets no fingerprint (trusted).
             if self._ensure_engine(
@@ -410,9 +425,7 @@ class OwlV2TRT(OwlV2):
         state = self._heads_state()
         if state != self._trt_heads_state:
             current = self._heads_fingerprint()
-            self._trt_heads_stale = not np.allclose(
-                current, self._trt_heads_fingerprint, rtol=1e-6, atol=1e-6
-            )
+            self._trt_heads_stale = not _fingerprints_match(current, self._trt_heads_fingerprint)
             self._trt_heads_state = state
             if self._trt_heads_stale:
                 warnings.warn(
@@ -425,6 +438,7 @@ class OwlV2TRT(OwlV2):
     def _use_trt_heads_for(self, pixel_values, query_embeds) -> bool:
         return (
             self.trt_heads is not None
+            and self.point_slot_head is None  # the heads engine has no slot layer
             and not torch.is_grad_enabled()
             and query_embeds.ndim == 2
             and query_embeds.shape[-1] == self.text_dim
@@ -489,94 +503,157 @@ class OwlV2TRT(OwlV2):
     # scorer and heads), and is skipped with a warning once they change.
 
     def _detector_config(self):
-        """Pruning the padding-free engine is built for ({} for none), or None if it cannot export."""
-        prune = getattr(self.vision_model.encoder, "prune", None)
+        """What the padding-free engine is built for ({} for no pruning), or None if it cannot export.
+
+        A fixed keep without point slots is one engine with the keep baked in.
+        ``parts`` is the front/back pair, where torch picks the tokens: any
+        threshold or keep, and point slots.
+        """
+        prune = self._trt_prune()
+        slots = self.point_slot_grid
         if prune is None:
-            return {}
-        if prune.get("mode", "drop") != "drop" or prune.get("threshold") is not None \
-                or self.point_slot_head is not None:
+            return {} if slots == 1 else None
+        if prune.get("mode", "drop") != "drop":
             return None
-        return {"after": prune["after"], "keep": prune["keep"], "registers": prune.get("registers", 0)}
+        config = {"after": prune["after"], "registers": prune.get("registers", 0)}
+        if prune.get("threshold") is None and slots == 1:
+            return {**config, "keep": prune["keep"]}
+        return {**config, "parts": True, "slots": slots}
 
-    def _detector_paths(self, config) -> tuple[Path, Path]:
+    def _trt_prune(self):
+        """The pruning the engines run: the one in force, or, for a point-slot model
+        with pruning switched off, its front/back pair keeping every token (the
+        square heads engine has no slot layer)."""
+        encoder = self.vision_model.encoder
+        prune = encoder.active_prune()
+        stored = getattr(encoder, "prune", None)
+        if prune is None and stored is not None and self.point_slot_grid > 1:
+            return {**stored, "keep": 1.0, "threshold": None}
+        return prune
+
+    def _detector_engines(self, config) -> list[Path]:
         engine = self.detector_engine_path
+        if not config:
+            return [engine]
+        suffix = f"_b{config['after']}"
+        if "keep" in config:
+            suffix += f"_k{round(config['keep'] * 100)}"
+        if config["registers"]:
+            suffix += f"_r{config['registers']}"
+        if not config.get("parts"):
+            return [engine.with_name(engine.stem + suffix + engine.suffix)]
+        if config["slots"] > 1:
+            suffix += f"_s{config['slots']}"
+        return [engine.with_name(f"{engine.stem}{suffix}_{part}{engine.suffix}") for part in ("front", "back")]
+
+    def _detector_parameters(self, config):
+        yield from self._vision_parameters()
+        yield from self._head_parameters()
         if config:
-            suffix = f"_b{config['after']}_k{round(config['keep'] * 100)}"
-            if config["registers"]:
-                suffix += f"_r{config['registers']}"
-            engine = engine.with_name(engine.stem + suffix + engine.suffix)
-        return engine.with_suffix(".onnx"), engine
+            yield from self.vision_model.encoder.token_scorer.parameters()
+        if self.point_slot_head is not None:
+            yield from self.point_slot_head.parameters()
 
-    def _detector_fingerprint(self) -> list[float]:
-        return self._vision_fingerprint() + self._heads_fingerprint()
+    def _detector_fingerprint(self, config) -> list[float]:
+        with torch.no_grad():
+            stats = [
+                torch.stack([p.double().sum(), p.double().square().sum()])
+                for p in self._detector_parameters(config)
+            ]
+            return torch.stack(stats).flatten().cpu().tolist()
 
-    def _detector_weights_state(self):
-        return self._vision_state() + self._heads_state()
+    def _detector_weights_state(self, config):
+        key = "detector" + json.dumps(config, sort_keys=True)
+        return self.parameter_state(key, lambda: self._detector_parameters(config))
 
     def _load_trt_detector(self, config, build: bool):
-        onnx_path, engine_path = self._detector_paths(config)
-        if not engine_path.exists() and build and self._can_build():
-            self._build_trt_detector(onnx_path, engine_path)
-        if not engine_path.exists():
+        engines = self._detector_engines(config)
+        if not all(path.exists() for path in engines) and build and self._can_build():
+            self._build_trt_detector(config, engines)
+        if not all(path.exists() for path in engines):
             return None
-        runner = PaddingFreeDetectorTRT(engine_path)
-        fp_path = engine_path.with_name(engine_path.name + ".json")
+        if config.get("parts"):
+            front = TRTRunner(engines[0], input_names=["image"], output_names=["tokens", "priority"])
+            back = TRTRunner(
+                engines[1],
+                input_names=["tokens", "token_index", "query_embeds"],
+                output_names=["pred_logits", "objectness_logits", "pred_boxes"],
+                reuse_outputs=False,
+            )
+            image_runner, query_runner = front, back
+            runner = (front, back)
+        else:
+            runner = PaddingFreeDetectorTRT(engines[0])
+            image_runner = query_runner = runner.runner
+        fp_path = engines[-1].with_name(engines[-1].name + ".json")
         # An engine without a fingerprint is trusted, as for the other engines.
         if fp_path.exists():
             fingerprint = json.loads(fp_path.read_text())["fingerprint"]
         else:
-            fingerprint = self._detector_fingerprint()
+            fingerprint = self._detector_fingerprint(config)
         return {
             "runner": runner,
-            "path": engine_path,
+            "config": config,
+            "path": engines[-1],
             "fingerprint": fingerprint,
             "state": None,
             "stale": False,
-            "max_batch": runner.runner.max_shape("image")[0],
-            "max_queries": runner.runner.max_shape("query_embeds")[0],
+            "max_batch": image_runner.max_shape("image")[0],
+            "max_queries": query_runner.max_shape("query_embeds")[0],
         }
 
-    def _build_trt_detector(self, onnx_path: Path, engine_path: Path):
-        from OWLv2torch.torch_version.build_engine import build_detector_engine
-        from OWLv2torch.torch_version.export import export_padding_free_detector
+    def _build_trt_detector(self, config, engines: list[Path]):
+        from OWLv2torch.torch_version.build_engine import build_detector_engine, build_pruned_detector_engines
+        from OWLv2torch.torch_version.export import export_padding_free_detector, export_pruned_detector_parts
 
-        for path in (engine_path, onnx_path):
+        onnx_paths = [path.with_suffix(".onnx") for path in engines]
+        for path in (*engines, *onnx_paths):
             path.unlink(missing_ok=True)
-        engine_path.parent.mkdir(parents=True, exist_ok=True)
+        engines[0].parent.mkdir(parents=True, exist_ok=True)
         kwargs = self.engine_build_kwargs
-        print(f"Exporting OWLv2 padding-free detector ONNX to {onnx_path}")
-        with torch.inference_mode(False):
-            export_padding_free_detector(self, str(onnx_path), fp16=self.fp16, max_batch=kwargs["max_batch"])
-        print(f"Building OWLv2 padding-free detector TensorRT engine to {engine_path}")
         S = self.image_size
-        build_detector_engine(
-            onnx_file_path=str(onnx_path),
-            engine_file_path=str(engine_path),
-            image_size=S,
-            patch_size=self.patch_size,
-            opt_hw=(S, S),
-            max_batch=kwargs["max_batch"],
-            max_queries=kwargs["max_queries"],
-            workspace_gb=kwargs["workspace_gb"],
-        )
-        if engine_path.exists():
-            engine_path.with_name(engine_path.name + ".json").write_text(
-                json.dumps({"fingerprint": self._detector_fingerprint()})
+        shared = {"max_batch": kwargs["max_batch"], "max_queries": kwargs["max_queries"],
+                  "workspace_gb": kwargs["workspace_gb"]}
+        what = "pruned detector (front and back)" if config.get("parts") else "padding-free detector"
+        print(f"Exporting OWLv2 {what} ONNX to {onnx_paths[0].parent}")
+        with torch.inference_mode(False):
+            if config.get("parts"):
+                export_pruned_detector_parts(
+                    self, str(onnx_paths[0]), str(onnx_paths[1]), fp16=self.fp16, max_batch=kwargs["max_batch"]
+                )
+            else:
+                export_padding_free_detector(self, str(onnx_paths[0]), fp16=self.fp16, max_batch=kwargs["max_batch"])
+        print(f"Building OWLv2 {what} TensorRT engine to {engines[0].parent}")
+        if config.get("parts"):
+            prune = self._trt_prune()
+            build_pruned_detector_engines(
+                str(onnx_paths[0]), str(onnx_paths[1]), str(engines[0]), str(engines[1]),
+                image_size=S, patch_size=self.patch_size, vision_dim=self.vision_dim, text_dim=self.text_dim,
+                opt_keep=prune["keep"] if prune.get("threshold") is None else 0.25, **shared,
+            )
+        else:
+            build_detector_engine(
+                onnx_file_path=str(onnx_paths[0]), engine_file_path=str(engines[0]),
+                image_size=S, patch_size=self.patch_size, opt_hw=(S, S), **shared,
+            )
+        if all(path.exists() for path in engines):
+            engines[-1].with_name(engines[-1].name + ".json").write_text(
+                json.dumps({"fingerprint": self._detector_fingerprint(config)})
             )
 
     def prepare_trt_detector(self, rebuild: bool = False):
-        """Load the padding-free engine for the current pruning, building it if missing.
+        """Load the padding-free engine(s) for the current pruning, building them if missing.
 
-        ``rebuild`` re-exports it from the current weights (after a fine-tune).
-        Returns False when there is none (no TensorRT, or an adaptive-threshold,
-        kv or point-slot setup, which does not export).
+        ``rebuild`` re-exports from the current weights (after a fine-tune).
+        Returns False when there is none (no TensorRT, kv-mode pruning, or point
+        slots without pruning, which do not export).
         """
         config = self._detector_config()
         if config is None or not (TRT_AVAILABLE and torch.cuda.is_available()):
             return False
         key = json.dumps(config, sort_keys=True)
         if rebuild:
-            for path in self._detector_paths(config):
+            for path in self._detector_engines(config):
                 path.unlink(missing_ok=True)
         elif self._trt_detectors.get(key) is not None:
             return True
@@ -584,13 +661,13 @@ class OwlV2TRT(OwlV2):
         return self._trt_detectors[key] is not None
 
     def build_trt_detector(self):
-        """Re-export and rebuild the padding-free engine from the current weights."""
+        """Re-export and rebuild the padding-free engine(s) from the current weights."""
         return self.prepare_trt_detector(rebuild=True)
 
     def _needs_trt_detector(self, pixel_values) -> bool:
         """The fixed-size engines cannot serve this input or this tower."""
         cropped = tuple(pixel_values.shape[-2:]) != (self.image_size, self.image_size)
-        return cropped or getattr(self.vision_model.encoder, "prune", None) is not None
+        return cropped or self._trt_prune() is not None
 
     def _trt_detector_for(self, pixel_values, query_embeds):
         if not self._needs_trt_detector(pixel_values) or torch.is_grad_enabled():
@@ -615,10 +692,10 @@ class OwlV2TRT(OwlV2):
         return detector if usable else None
 
     def _trt_detector_matches_weights(self, detector) -> bool:
-        state = self._detector_weights_state()
+        state = self._detector_weights_state(detector["config"])
         if state != detector["state"]:
-            current = self._detector_fingerprint()
-            detector["stale"] = not np.allclose(current, detector["fingerprint"], rtol=1e-6, atol=1e-6)
+            current = self._detector_fingerprint(detector["config"])
+            detector["stale"] = not _fingerprints_match(current, detector["fingerprint"])
             detector["state"] = state
             if detector["stale"]:
                 warnings.warn(
@@ -629,15 +706,95 @@ class OwlV2TRT(OwlV2):
         return not detector["stale"]
 
     def _detect_with_trt_detector(self, detector, pixel_values, query_embeds, query_mask):
-        pred_logits, objectness_logits, pred_boxes, token_index = detector["runner"](pixel_values, query_embeds)
+        batch_size = pixel_values.shape[0]
+        if detector["config"].get("parts"):
+            pred_logits, objectness_logits, pred_boxes = self._detect_with_trt_parts(
+                detector["runner"], pixel_values, query_embeds
+            )
+        else:
+            pred_logits, objectness_logits, pred_boxes, token_index = detector["runner"](pixel_values, query_embeds)
+            self.detection_token_index = token_index.long()
         pred_logits = self._mask_shared_queries(pred_logits, query_mask)
-        self.detection_token_index = token_index.long()
-        text_features = query_embeds.to(pred_logits.dtype).unsqueeze(0).expand(pixel_values.shape[0], -1, -1)
+        text_features = query_embeds.to(pred_logits.dtype).unsqueeze(0).expand(batch_size, -1, -1)
         return pred_logits, objectness_logits, pred_boxes, None, (None, text_features)
 
-    def load_token_scorer(self, path, keep=None, threshold=None, registers=None):
+    def _detect_with_trt_parts(self, runners, pixel_values, query_embeds):
+        """Front engine, token choice in torch, back engine.
+
+        With a threshold the images of a batch keep different numbers of tokens,
+        so the back engine runs once per image and the outputs are padded to the
+        widest, as the torch tower's are.
+        """
+        front, back = runners
+        prune = self._trt_prune()
+        tokens, priority = front(image=pixel_values.float())
+        top, valid = select_tokens(priority, prune)
+        full_index = self.full_grid_index(top, pixel_values.shape[-1] // self.patch_size)
+        gather = torch.cat([torch.zeros_like(top[:, :1]), top + 1], dim=1)
+        tokens = tokens.gather(1, gather.unsqueeze(-1).expand(-1, -1, tokens.shape[-1]))
+        queries = query_embeds.float()
+        self.detection_token_index = full_index if self.point_slot_head is None else None
+        if valid is None:
+            return back(tokens=tokens, token_index=full_index.int(), query_embeds=queries)
+        outputs = []
+        slots = self.point_slot_grid ** 2
+        for image, count in enumerate(valid.sum(1).tolist()):
+            part = back(
+                tokens=tokens[image:image + 1, :1 + count],
+                token_index=full_index[image:image + 1, :count].int(),
+                query_embeds=queries,
+            )
+            pad = (top.shape[1] - count) * slots
+            outputs.append([torch.nn.functional.pad(out, (0, 0) * (out.ndim - 2) + (0, pad)) for out in part])
+        pred_logits, objectness_logits, pred_boxes = (torch.cat(outs) for outs in zip(*outputs))
+        pred_logits, objectness_logits = self.mask_padded_tokens(pred_logits, objectness_logits, valid)
+        return pred_logits, objectness_logits, pred_boxes
+
+    def load_token_scorer(self, path=None, keep=None, threshold=None, registers=None):
         super().load_token_scorer(path, keep=keep, threshold=threshold, registers=registers)
         self.prepare_trt_detector()
+        return self
+
+    def set_token_pruning(self, threshold=None, keep=None, min_keep=0.02, registers=None, enabled=True):
+        super().set_token_pruning(
+            threshold=threshold, keep=keep, min_keep=min_keep, registers=registers, enabled=enabled
+        )
+        self.prepare_trt()
+        return self
+
+    @classmethod
+    def from_checkpoint(cls, path, **kwargs) -> "OwlV2TRT":
+        """:meth:`OwlV2.from_checkpoint` with TensorRT engines built from the checkpoint's weights.
+
+        The engines live in ``trt_<checkpoint name>/`` next to the checkpoint unless
+        ``output_dir`` (or explicit engine paths) say otherwise, so they never mix
+        with the pretrained model's. Missing ones are built here, which takes a
+        minute or two the first time; pass ``build_missing=False`` to only load.
+        """
+        path = Path(path)
+        kwargs.setdefault("output_dir", path.parent / f"trt_{path.stem}")
+        build_missing = kwargs.pop("build_missing", True)
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        # Engines are built after the weights are in, never from the pretrained ones.
+        model = cls(model_type=checkpoint.get("model_type", "base"), build_missing=False, **kwargs)
+        model.apply_checkpoint(checkpoint).eval()
+        model.build_missing = build_missing
+        # Engines found at construction were checked against the pretrained weights.
+        model.trt = model.trt_heads = None
+        model.prepare_trt()
+        return model
+
+    def prepare_trt(self):
+        """Build (if allowed) and load the engines the current configuration runs on."""
+        if self._trt_prune() is not None or self.preprocess_pad_drop:
+            self.prepare_trt_detector()
+            return self
+        if self.build_missing:
+            self._ensure_artifacts()
+        if self.trt is None:
+            self._load_trt_vision()
+        if self.trt_heads is None:
+            self._load_trt_heads()
         return self
 
     # ------------------------------------------------------------------ vision
@@ -647,7 +804,10 @@ class OwlV2TRT(OwlV2):
     # otherwise be scored with pretrained features, silently.
 
     def _vision_parameters(self):
-        yield from self.vision_model.parameters()
+        # The token scorer is not in the vision engine; the pruned engines add it.
+        for name, parameter in self.vision_model.named_parameters():
+            if "token_scorer." not in name:
+                yield parameter
 
     def _vision_fingerprint(self) -> list[float]:
         with torch.no_grad():
@@ -713,9 +873,7 @@ class OwlV2TRT(OwlV2):
         state = self._vision_state()
         if state != self._trt_vision_state:
             current = self._vision_fingerprint()
-            self._trt_vision_stale = not np.allclose(
-                current, self._trt_vision_fingerprint, rtol=1e-6, atol=1e-6
-            )
+            self._trt_vision_stale = not _fingerprints_match(current, self._trt_vision_fingerprint)
             self._trt_vision_state = state
             if self._trt_vision_stale:
                 warnings.warn(
@@ -747,7 +905,8 @@ class OwlV2TRT(OwlV2):
 
     def _get_vision_outputs(self, pixel_values):
         square = tuple(pixel_values.shape[-2:]) == (self.image_size, self.image_size)
-        if square and self.trt is not None and self.trt_vision_matches_weights():
+        fits = self.trt is not None and pixel_values.shape[0] <= self.trt.max_shape("image")[0]
+        if square and fits and self.trt_vision_matches_weights():
             return self.trt_inference(pixel_values)
         return self.vision_model(pixel_values)
 

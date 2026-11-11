@@ -114,10 +114,64 @@ boxes = boxes.gather(1, token[..., None].expand(-1, -1, 4))
 - `multi_label=True` lets a token report several classes: +0.004 COCO and
   +0.03 Fashionpedia mAP, −0.002 on DIOR, so leave it off for aerial images.
 
-Cropped (non-square) inputs run on the torch tower or a padding-free engine
-(`PaddingFreeDetectorTRT`, see `tools/arch_speedup/export_pruned.py`); the
-fixed-size `OwlV2TRT` engine takes `blur` only. Batch images of similar aspect
-ratio together. Measurements are in `docs/arch-speedup-findings.md`.
+Cropped (non-square) inputs run on the torch tower or, with `OwlV2TRT`, on a
+padding-free engine it builds itself. Batch images of similar aspect ratio
+together. Measurements are in `docs/arch-speedup-findings.md`.
+
+#### Token pruning
+
+A small scorer after an early block picks the patch tokens worth finishing;
+the rest are dropped and produce no detections. The same three calls work on
+`OwlV2` and `OwlV2TRT`, with the original weights or a fine-tuned checkpoint:
+
+```python
+# Original weights: the bundled scorer, distilled from the model's own objectness
+# (base: block 4, large: block 8; both keep 60% of the grid by default).
+model = OwlV2TRT(output_dir="trt_engines").cuda().eval()        # or OwlV2("base")
+model.set_preprocessing(blur=0.5, pad_drop=True)
+model.load_token_scorer()
+
+# Fine-tuned with train_text.py --prune-after: scorer, input size, point slots and
+# merged LoRA all come from the checkpoint; TensorRT engines go next to it.
+model = OwlV2TRT.from_checkpoint("text_checkpoints/<run>/final.pth").cuda()   # or OwlV2.from_checkpoint
+
+model.set_token_pruning(keep=0.6)        # every image keeps 60% of the full grid
+model.set_token_pruning(threshold=-7)    # each image keeps the tokens scoring above -7
+model.set_token_pruning(enabled=False)   # all tokens again
+print(model.token_pruning)
+```
+
+Zero-shot base on COCO mini500, RTX 5070 Ti, batch 1 (ms per image, tower and heads):
+
+| setting | mAP | tokens | TensorRT | compiled torch |
+|---|---|---|---|---|
+| original, square | 0.4966 | 100% | 10.8 | 12.6 |
+| `pad_drop` | 0.5057 | 73% | 6.8 | 8.6 |
+| + `threshold=-7` | 0.5054 | 56% | 6.2 | 7.9 |
+| + `threshold=-6.5` | 0.5037 | 49% | 5.7 | 7.4 |
+| + `keep=0.6` | 0.5029 | 60% | 5.7 | 7.4 |
+
+Large, same setup: `pad_drop` 0.5000 mAP at 32.0 ms (TensorRT) / 40.2 ms
+(torch); `+ keep=0.6` 0.5007 at 26.7 / 33.5 ms; the square original runs at
+53.3 / 61.3 ms. Thresholds were not swept for large.
+
+- The bundled scorers (`OWLv2torch/weights/`, 0.3 and 0.5 MB) are for the
+  pretrained weights only; `load_token_scorer()` refuses on a model loaded
+  with `from_checkpoint`. A fine-tune needs its own scorer, trained with it
+  (`train_text.py --prune-after`) or distilled with
+  `tools/arch_speedup/distill_scorer.py`, and shipped with its checkpoint.
+- TensorRT mAP is within 0.0007 of torch on every row. Engines are built on
+  first use: one per fixed `keep`, and one front/back pair (split at the prune
+  block, token choice in torch) that serves every threshold.
+- The threshold is on the scorer's logit, so its scale belongs to the scorer:
+  around -6 to -7 for the zero-shot scorers, around -4 for one trained with the
+  model. Check `model.token_pruning` and the kept share on your own images.
+- With a threshold, the images of a batch keep different numbers of tokens.
+  Torch packs them (a batch costs the sum, not the largest); outputs are padded
+  to the widest image with the lowest score, and `detection_token_index` is -1
+  there.
+- Zero-shot pruning suits natural images. On aerial tiles (DIOR) a 60% keep
+  cost 0.008 mAP; shrink with `long_side` there instead.
 
 ### TensorRT vision tower
 

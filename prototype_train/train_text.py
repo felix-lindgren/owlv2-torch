@@ -362,7 +362,7 @@ class TextQueryDetector(nn.Module):
         attention_mask = token_ids == 0
         keep_idx = prune_force = None
         self.aux_loss = None
-        pruning = getattr(self.owl.vision_model.encoder, "prune", None) is not None
+        pruning = self.owl.vision_model.encoder.active_prune() is not None
         key_bias = None
         if self.training and targets is not None and getattr(self, "token_keep", 1.0) < 1.0:
             keep_idx = self.choose_tokens(targets, pixel_values.device)
@@ -1620,7 +1620,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--merge-after", type=int, default=None)
     parser.add_argument("--merge-frac", type=float, default=0.5)
     parser.add_argument("--merge-noprop", action="store_true")
-    parser.add_argument("--prune-keep", type=float, default=0.25)
+    parser.add_argument("--prune-keep", type=float, default=0.25,
+                        help="Fraction of the patch grid kept in training (and in evaluation "
+                        "without --prune-threshold).")
+    parser.add_argument("--prune-threshold", type=float, default=None,
+                        help="Evaluate with an adaptive keep: each image keeps the tokens whose "
+                        "scorer logit clears this (e.g. -3), at least --prune-min-keep of the grid. "
+                        "Training still keeps --prune-keep. Saved with the checkpoint, so "
+                        "OwlV2.from_checkpoint starts from it.")
+    parser.add_argument("--prune-min-keep", type=float, default=0.02)
     parser.add_argument("--prune-registers", type=int, default=0)
     parser.add_argument("--drop-vision-layers", type=int, nargs="+", default=None,
                         help="Remove these vision blocks (pretrained indices) before training.")
@@ -1850,7 +1858,10 @@ def main(argv: list[str] | None = None) -> None:
         if args.merge_after is not None:
             model.enable_token_merging(args.merge_after, args.merge_frac, not args.merge_noprop)
         if args.prune_after is not None:
-            model.enable_token_pruning(args.prune_after, args.prune_keep, args.prune_mode, args.prune_registers)
+            model.enable_token_pruning(
+                args.prune_after, args.prune_keep, args.prune_mode, args.prune_registers,
+                threshold=args.prune_threshold, min_keep=args.prune_min_keep,
+            )
             if initial_checkpoint is not None:
                 scorer_state = {
                     key.split("token_scorer.", 1)[1]: value

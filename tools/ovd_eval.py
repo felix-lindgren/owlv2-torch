@@ -101,7 +101,7 @@ def detect(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run OWLv2 open-vocabulary detection."""
     batch_size = pixel_values.shape[0]
-    pruning = getattr(model.vision_model.encoder, "prune", None) is not None
+    pruning = model.vision_model.encoder.active_prune() is not None
     if pruning or pixel_values.shape[-2:] != (model.image_size, model.image_size):
         # Token pruning and padding-free (cropped) inputs go through the model's own
         # detection path; its outputs cover only the tokens the tower kept.
@@ -1258,7 +1258,8 @@ def main() -> None:
     parser.add_argument("--prune-keep", type=float, default=None,
                         help="Fraction of the full patch grid kept after the scorer's block.")
     parser.add_argument("--prune-threshold", type=float, default=None,
-                        help="Also keep every token scoring above this logit (adaptive keep).")
+                        help="Adaptive keep: each image keeps the tokens scoring above this logit, "
+                        "at least --prune-keep of the grid (give a small one, e.g. 0.02).")
     parser.add_argument(
         "--trt-detector-engine", type=Path, default=None,
         help="Engine from tools/arch_speedup/export_pruned.py (tower + heads, pruning baked in); "
@@ -1269,8 +1270,6 @@ def main() -> None:
     if args.trt_detector_engine is not None and (args.tensorrt or args.prune_scorer or args.checkpoint):
         raise SystemExit("--trt-detector-engine already holds the tower, heads and pruning of the "
                          "original weights; drop --tensorrt/--prune-scorer/--checkpoint.")
-    if args.tensorrt and args.prune_threshold is not None:
-        raise SystemExit("--prune-threshold (adaptive keep) does not export to TensorRT; drop one of them.")
 
     checkpoint = None
     if args.checkpoint:
@@ -1325,7 +1324,7 @@ def main() -> None:
         print(f"Loaded fine-tuned weights from {args.checkpoint} (wise_alpha={args.wise_alpha})")
     if args.prune_scorer is not None:
         model.load_token_scorer(args.prune_scorer, keep=args.prune_keep, threshold=args.prune_threshold)
-        print(f"Token pruning: {model.vision_model.encoder.prune}")
+        print(f"Token pruning: {model.token_pruning}")
     model.set_preprocessing(blur=args.blur, long_side=args.long_side, pad_drop=args.pad_drop)
     detector_engine = None
     if args.trt_detector_engine is not None:

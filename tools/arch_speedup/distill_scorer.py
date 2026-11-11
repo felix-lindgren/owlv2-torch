@@ -11,6 +11,7 @@ The scorer has ``OwlV2.enable_token_pruning``'s architecture; load the output
 with ``OwlV2.load_token_scorer(path)``. One run trains a scorer per ``--after``.
 
 python tools/arch_speedup/distill_scorer.py --after 4 6 --out-dir text_checkpoints/zeroshot_scorers
+python tools/arch_speedup/distill_scorer.py --model-type large --after 8   # objectness_scorer_large_b8.pt
 """
 import argparse
 import math
@@ -69,6 +70,8 @@ def make_scorer(model):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--after", type=int, nargs="+", default=[4, 6])
+    p.add_argument("--model-type", default="base", choices=["base", "large"],
+                   help="large has 24 blocks: block 8 sits where base's block 4 does")
     p.add_argument("--sources", nargs="+", default=DEFAULT_SOURCES, help="folder:count")
     p.add_argument("--val-images", type=int, default=200, help="held out from the sampled images")
     p.add_argument("--epochs", type=int, default=3)
@@ -80,7 +83,7 @@ def main():
     args = p.parse_args()
 
     torch.manual_seed(args.seed)
-    model = OwlV2("base").eval().cuda()
+    model = OwlV2(args.model_type).eval().cuda()
     for param in model.parameters():
         param.requires_grad_(False)
     scorers = {a: make_scorer(model).cuda() for a in args.after}
@@ -143,11 +146,13 @@ def main():
     for a, scorer in scorers.items():
         recall = {k: hits[(a, k)] / max(1, positives) for k in (0.25, 0.5)}
         print(f"block {a}: recall of objectness>0.1 tokens in top 25% {recall[0.25]:.4f}, top 50% {recall[0.5]:.4f}")
-        out = args.out_dir / f"objectness_scorer_b{a}.pt"
+        tag = "" if args.model_type == "base" else f"{args.model_type}_"
+        out = args.out_dir / f"objectness_scorer_{tag}b{a}.pt"
         torch.save({
             "scorer": {k: v.cpu() for k, v in scorer.state_dict().items()},
             "config": {
                 "after": a, "keep": args.keep, "registers": args.registers, "threshold": None,
+                "model_type": args.model_type,
                 "target": "objectness", "images": len(train_paths), "epochs": args.epochs,
                 "sources": args.sources, "val_recall": recall,
             },

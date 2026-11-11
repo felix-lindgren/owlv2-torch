@@ -182,13 +182,16 @@ class PaddingFreeDetector(nn.Module):
         self.box_head = model.box_head
         self.register_buffer("box_bias_grid", model.box_bias.detach().reshape(P, P, 4).clone())
         self.grid_side = P
-        prune = getattr(vision.encoder, "prune", None)
+        prune = vision.encoder.active_prune()
         self.prune_after = None
         if prune is not None:
             if prune.get("mode", "drop") != "drop" or prune.get("threshold") is not None:
-                raise ValueError("Only fixed-budget drop pruning exports; unset the threshold")
+                raise ValueError(
+                    "Only fixed-budget drop pruning exports as one engine; an adaptive "
+                    "threshold uses export_pruned_detector_parts"
+                )
             if model.point_slot_head is not None:
-                raise ValueError("Point-slot heads do not export")
+                raise ValueError("Point-slot heads export with export_pruned_detector_parts")
             self.prune_after = prune["after"]
             self.keep_tokens = max(1, round(prune["keep"] * prune.get("full_tokens", P * P)))
             self.registers = prune.get("registers", 0)
@@ -259,6 +262,147 @@ def export_padding_free_detector(model: OwlV2, onnx_path: str, fp16: bool = True
     sidecar = onnx_path.with_name(onnx_path.name + ".data")
     if sidecar.exists():
         sidecar.unlink()
+
+
+FRONT_OUTPUTS = ["tokens", "priority"]
+BACK_OUTPUTS = ["pred_logits", "objectness_logits", "pred_boxes"]
+
+
+class PrunedDetectorFront(nn.Module):
+    """Image -> token states at the prune block and each patch token's keep priority.
+
+    The first half of a pruned tower. The caller picks the tokens to keep
+    (``owlv2.select_tokens``: a fixed fraction or a per-image threshold, which a
+    single engine cannot express as a shape) and hands them to
+    :class:`PrunedDetectorBack`. ``image`` may have its padding cropped off, as
+    for :class:`PaddingFreeDetector`. ``priority`` is the scorer logit, lifted by
+    2e4 for the highest-norm register tokens, as ``Encoder._token_priority`` does.
+    """
+
+    def __init__(self, model: OwlV2):
+        super().__init__()
+        vision = model.vision_model
+        # Switched off still exports: the caller may keep every token.
+        prune = getattr(vision.encoder, "prune", None)
+        if prune is None or prune.get("mode", "drop") != "drop":
+            raise ValueError("Needs a model with drop-mode token pruning")
+        P, dim = model.sqrt_num_patches, model.vision_dim
+        self.patch_embedding = vision.patch_embedding
+        self.class_embedding = vision.class_embedding
+        positions = vision.position_embedding.weight.detach()
+        self.register_buffer("position_cls", positions[:1].clone())
+        self.register_buffer("position_grid", positions[1:].reshape(P, P, dim).clone())
+        self.pre_layernorm = vision.pre_layernorm
+        self.layers = vision.encoder.layers[:prune["after"]]
+        self.token_scorer = vision.encoder.token_scorer
+        self.registers = prune.get("registers", 0)
+
+    def forward(self, image):
+        dtype = self.position_grid.dtype
+        patches = self.patch_embedding(image.to(dtype))
+        rows, cols = patches.shape[-2], patches.shape[-1]
+        batch, dim = patches.shape[0], patches.shape[1]
+        x = patches.flatten(2).transpose(1, 2) + self.position_grid[:rows, :cols].reshape(1, rows * cols, dim)
+        cls = (self.class_embedding.to(dtype) + self.position_cls).expand(batch, 1, dim)
+        x = self.pre_layernorm(torch.cat([cls, x], dim=1))
+        for layer in self.layers:
+            x = layer(x)
+        priority = self.token_scorer(x[:, 1:]).squeeze(-1).float()
+        if self.registers:
+            norms = x[:, 1:].float().norm(dim=-1)
+            cutoff = norms.topk(self.registers, dim=1).values[:, -1:]
+            priority = torch.where(norms >= cutoff, priority + 2e4, priority)
+        return x, priority
+
+
+class PrunedDetectorBack(nn.Module):
+    """Kept token states + their full-grid indices + shared queries -> detections.
+
+    ``tokens`` is ``[B, 1 + K, D]`` (CLS first) in the tower's precision,
+    ``token_index`` ``[B, K]`` int32. With point slots every token yields
+    ``grid**2`` predictions, token-major, as ``OwlV2.kept_box_bias`` orders them.
+    """
+
+    def __init__(self, model: OwlV2):
+        super().__init__()
+        vision = model.vision_model
+        # Switched off still exports: the caller may keep every token.
+        prune = getattr(vision.encoder, "prune", None)
+        if prune is None or prune.get("mode", "drop") != "drop":
+            raise ValueError("Needs a model with drop-mode token pruning")
+        self.layers = vision.encoder.layers[prune["after"]:]
+        self.post_layernorm = vision.post_layernorm
+        self.layer_norm = model.layer_norm
+        self.class_head = model.class_head
+        self.objectness_head = model.objectness_head
+        self.box_head = model.box_head
+        self.point_slot_head = model.point_slot_head
+        P = model.sqrt_num_patches
+        every = torch.arange(P * P, device=model.box_bias.device)[None]
+        # [P * P, slots, 4]: the box priors of each token's predictions.
+        self.register_buffer("box_bias", model.kept_box_bias(every).detach().reshape(P * P, -1, 4).clone())
+
+    def forward(self, tokens, token_index, query_embeds):
+        dtype = self.box_bias.dtype
+        x = tokens.to(dtype)
+        for layer in self.layers:
+            x = layer(x)
+        features = self.post_layernorm(x)
+        image_feats = self.layer_norm(features[:, 1:] * features[:, :1])
+        batch, dim = image_feats.shape[0], image_feats.shape[-1]
+        if self.point_slot_head is not None:
+            image_feats = self.point_slot_head(image_feats).reshape(batch, -1, dim)
+        box_bias = self.box_bias[token_index.to(torch.int64)].reshape(batch, -1, 4)
+        text = query_embeds.to(dtype).unsqueeze(0).expand(batch, -1, -1)
+        pred_logits, _ = self.class_head(image_feats, text, None)
+        objectness_logits = self.objectness_head(image_feats)[..., 0]
+        pred_boxes = torch.sigmoid(self.box_head(image_feats) + box_bias)
+        return pred_logits.float(), objectness_logits.float(), pred_boxes.float()
+
+
+def _save_single_file(onnx_path: Path):
+    # Fold the exporter's side ``.data`` file back into one self-contained ONNX.
+    onnx.save_model(onnx.load(str(onnx_path)), str(onnx_path))
+    sidecar = onnx_path.with_name(onnx_path.name + ".data")
+    if sidecar.exists():
+        sidecar.unlink()
+
+
+def export_pruned_detector_parts(model: OwlV2, front_path: str, back_path: str, fp16: bool = True,
+                                 max_batch: int = 8):
+    """Export :class:`PrunedDetectorFront` and :class:`PrunedDetectorBack`.
+
+    The token states between them stay in the tower's precision (fp16 by
+    default). Batch, image height/width, kept-token count and query count are
+    dynamic.
+    """
+    side, patch, dim = model.sqrt_num_patches, model.patch_size, model.vision_dim
+    batch = torch.export.Dim("batch", min=1, max=max_batch)
+    rows = torch.export.Dim("rows", min=1, max=side)
+    cols = torch.export.Dim("cols", min=1, max=side)
+    kept = torch.export.Dim("kept", min=1, max=side * side)
+    queries = torch.export.Dim("queries", min=1, max=4096)
+    front = _prepare(PrunedDetectorFront(model), fp16)
+    back = _prepare(PrunedDetectorBack(model), fp16)
+    dtype = torch.float16 if fp16 else torch.float32
+    image = torch.rand(2, 3, model.image_size, model.image_size * 3 // 4 // patch * patch)
+    with torch.no_grad():
+        torch.onnx.export(
+            front, (image,), str(front_path), input_names=["image"], output_names=FRONT_OUTPUTS,
+            dynamic_shapes={"image": {0: batch, 2: patch * rows, 3: patch * cols}},
+            opset_version=OPSET, dynamo=True,
+        )
+        _save_single_file(Path(front_path))
+        dummies = (torch.randn(2, 1 + 300, dim, dtype=dtype), torch.randint(0, side * side, (2, 300), dtype=torch.int32),
+                   torch.randn(16, model.text_dim))
+        torch.onnx.export(
+            back, dummies, str(back_path), input_names=["tokens", "token_index", "query_embeds"],
+            output_names=BACK_OUTPUTS,
+            dynamic_shapes={"tokens": {0: batch, 1: kept + 1}, "token_index": {0: batch, 1: kept},
+                            "query_embeds": {0: queries}},
+            opset_version=OPSET, dynamo=True,
+        )
+        _save_single_file(Path(back_path))
 
 
 def _parse_args():
