@@ -101,11 +101,44 @@ def svm_margins(flame: Flame, embeds: torch.Tensor) -> torch.Tensor:
 
 def build_model(args) -> OwlV2:
     if not args.tensorrt:
-        return OwlV2(args.model_size).eval().to(args.device)
+        model = OwlV2(args.model_size).eval().to(args.device)
+        if args.checkpoint:
+            from prototype_train.train_text import load_text_checkpoint
+
+            load_text_checkpoint(model, args.checkpoint)
+        return model
     from pseudo_label import build_trt_teacher
 
-    args.trt_engine, args.checkpoint = None, None
+    args.trt_engine = None
     return build_trt_teacher(args).eval()
+
+
+def shot_support(train, to_query: dict[int, int], box_format: str, annotations: str, shots: int, seed: int):
+    """The images ``train_text.py --shots-per-class shots --seed seed`` trains on, as FLAME support.
+
+    The COCO export keeps the HF ``image_id``s, so its ``select_shot_indices``
+    over the export's annotations names the same images in ``train``.
+    """
+    from types import SimpleNamespace
+
+    from pycocotools.coco import COCO
+
+    from prototype_train.train import select_shot_indices
+
+    coco = COCO(annotations)
+    ids = sorted(coco.imgs.keys())  # torchvision CocoDetection's order
+    picked = select_shot_indices(SimpleNamespace(ids=ids, coco=coco), sorted(coco.getCatIds()), shots, seed)
+    wanted = {ids[i] for i in picked}
+    rows = [i for i, image_id in enumerate(train["image_id"]) if int(image_id) in wanted]
+    assert len(rows) == len(wanted), f"{len(wanted) - len(rows)} shot images missing from the HF train split"
+    out = []
+    for i in rows:
+        sample = train[i]
+        boxes, cats = gt_boxes(sample, box_format)
+        keep = torch.tensor([c in to_query for c in cats.tolist()], dtype=torch.bool)
+        labels = torch.tensor([to_query[c] for c in cats[keep].tolist()], dtype=torch.long)
+        out.append((sample["image"].convert("RGB"), boxes[keep], labels))
+    return out
 
 
 def support_draw(train, class_ids: list[int], to_query: dict[int, int], box_format: str, n: int, seed: int):
@@ -215,6 +248,20 @@ def main() -> None:
     p.add_argument("--save-metrics", default=None)
     p.add_argument("--save-dump", default=None, help="Write per-view detections (npz) for later re-fusion.")
     p.add_argument("--device", default="cuda")
+    p.add_argument("--stack", action="store_true",
+                   help="Per support draw and support views score three configurations from the same proposals: "
+                        "A (this tool's scoring, original boxes), B (A with the FLAME box head applied to each "
+                        "view's boxes) and C (--stack-power / --stack-negatives, box head applied).")
+    p.add_argument("--stack-power", type=float, default=0.5, help="Objectness power of configuration C.")
+    p.add_argument("--stack-negatives", type=int, default=200, help="Hard and random negatives of configuration C.")
+    p.add_argument("--no-zero-shot", action="store_true", help="Skip the zero-shot scorer.")
+    p.add_argument("--checkpoint", default=None,
+                   help="train_text.py checkpoint to load (the 'zero-shot' scorer is then that model's text head).")
+    p.add_argument("--support-shots", type=int, default=None,
+                   help="Use train_text.py's --shots-per-class N images (seed = each --seeds) as the support, "
+                        "instead of --support-images random images per class.")
+    p.add_argument("--shots-annotations", default="/mnt/datasets/sat/dior_coco/train/annotations.json",
+                   help="COCO export train_text.py drew its shots from.")
     args = p.parse_args()
 
     dataset_id, eval_split, box_format, template = DATASETS["dior"]
@@ -233,23 +280,52 @@ def main() -> None:
     ref = Flame(model, queries, batch_size=args.batch_size)
 
     flames: dict[str, Flame] = {}
+    flame_c: dict[str, Flame] = {}
     for seed in args.seeds:
-        support = support_draw(train, class_ids, to_query, box_format, args.support_images, seed)
+        if args.support_shots:
+            support = shot_support(train, to_query, box_format, args.shots_annotations, args.support_shots, seed)
+        else:
+            support = support_draw(train, class_ids, to_query, box_format, args.support_images, seed)
         for sv in args.support_views:
             views = VIEW_SETS["identity" if sv == "none" else sv]
             flame = Flame(model, queries, batch_size=args.batch_size)
+            if args.stack:
+                flame_c[f"s{seed}_{sv}"] = Flame(model, queries, batch_size=args.batch_size,
+                                                 objectness_power=args.stack_power)
             start = time.perf_counter()
             for image, boxes, labels in support:
                 for view in views:
-                    flame.add_example(view_image(view, image),
-                                      map_boxes(view, boxes, image.width, image.height, inverse=False), labels)
+                    v_img, v_boxes = view_image(view, image), map_boxes(view, boxes, image.width, image.height, inverse=False)
+                    flame.add_example(v_img, v_boxes, labels)
+                    if args.stack:
+                        flame_c[f"s{seed}_{sv}"].add_example(v_img, v_boxes, labels, hard_negatives=args.stack_negatives,
+                                                             random_negatives=args.stack_negatives)
             flame.fit()
+            if args.stack:
+                flame_c[f"s{seed}_{sv}"].fit()
+                # Host RAM: the fitted SVMs and box heads are all scoring needs, and the half-precision
+                # example stores are several GB per rotated-support flame.
+                for f in (flame, flame_c[f"s{seed}_{sv}"]):
+                    f.examples = [[] for _ in f.queries]
+                    f.box_examples = []
+                print(f"  C: {sum(len(s['vectors']) for s in flame_c[f's{seed}_{sv}'].svms if s is not None)} support vectors")
             n_sv = sum(len(s["vectors"]) for s in flame.svms if s is not None)
             print(f"FLAME seed {seed} support {sv}: {len(support)} images x {len(views)} views, "
                   f"{n_sv} support vectors, {time.perf_counter() - start:.1f}s")
             flames[f"s{seed}_{sv}"] = flame
 
-    scorers = ["zero-shot"] + [f"flame_{key}_a{alpha:g}" for key in flames for alpha in args.alphas]
+    # Scorer sources: name -> (fit key, Flame, objectness power, apply the box head).
+    sources: dict[str, tuple] = {}
+    for key in flames:
+        for alpha in args.alphas:
+            if not args.stack:
+                sources[f"flame_{key}_a{alpha:g}"] = (key, flames[key], 1.0, False)
+            else:
+                sources[f"flame_{key}_a{alpha:g}_A"] = (key, flames[key], 1.0, False)
+                sources[f"flame_{key}_a{alpha:g}_B"] = (key, flames[key], 1.0, True)
+                sources[f"flame_{key}_a{alpha:g}_C"] = (key + "_C", flame_c[key], args.stack_power, True)
+    fit_flames = {key: flame for key, flame, _, _ in sources.values()}
+    scorers = ([] if args.no_zero_shot else ["zero-shot"]) + list(sources)
     eval_views = VIEW_SETS[args.tta]
     chunks: dict[tuple[str, str], list[np.ndarray]] = {(s, v): [] for s in scorers for v in eval_views}
 
@@ -260,29 +336,35 @@ def main() -> None:
         for batch in tqdm(loader, desc=f"eval x{len(eval_views)} views"):
             images = [s["image"].convert("RGB") for s in batch]
             for v_idx, view in enumerate(eval_views):
-                proposals = list(ref.proposals([view_image(view, im) for im in images]))
+                proposals = list(ref.proposal_features([view_image(view, im) for im in images]))
                 # One margin pass per FLAME over the whole batch's patches, then split per image.
                 all_embeds = torch.cat([prop[0] for prop in proposals])
                 margins = {key: svm_margins(flame, all_embeds).split([len(prop[0]) for prop in proposals])
-                           for key, flame in flames.items()}
-                for i, (s, im, (embeds, logits, objectness, boxes)) in enumerate(zip(batch, images, proposals)):
-                    boxes = map_boxes(view, boxes, im.width, im.height, inverse=True)
+                           for key, flame in fit_flames.items()}
+                for i, (s, im, (embeds, visual, logits, objectness, boxes)) in enumerate(zip(batch, images, proposals)):
+                    refined_boxes: dict[int, torch.Tensor] = {}
                     obj = torch.sigmoid(objectness)[:, None]
                     base = torch.sigmoid(logits) * obj
-                    scored = {"zero-shot": base}
-                    for key, flame in flames.items():
+                    scored = {} if args.no_zero_shot else {"zero-shot": (base, boxes)}
+                    for name, (key, flame, power, use_head) in sources.items():
                         margin = margins[key][i]
                         has = ~torch.isnan(margin[0])
-                        for alpha in args.alphas:
-                            refined = base.clone()
-                            refined[:, has] = torch.sigmoid(logits[:, has] + alpha * margin[:, has]) * obj
-                            scored[f"flame_{key}_a{alpha:g}"] = refined
-                        if not checked and flame.alpha in args.alphas:
-                            assert torch.allclose(scored[f"flame_{key}_a{flame.alpha:g}"],
-                                                  flame.scores(embeds, logits, objectness), atol=1e-5)
+                        alpha = float(name.split("_a")[-1].split("_")[0])
+                        weight = obj if power == 1 else obj.pow(power)
+                        scores = torch.sigmoid(logits) * weight
+                        scores[:, has] = torch.sigmoid(logits[:, has] + alpha * margin[:, has]) * weight
+                        if use_head:
+                            if id(flame) not in refined_boxes:
+                                refined_boxes[id(flame)] = flame.refine_boxes(visual, boxes)
+                            scored[name] = (scores, refined_boxes[id(flame)])
+                        else:
+                            scored[name] = (scores, boxes)
+                        if not checked and flame.alpha == alpha:
+                            assert torch.allclose(scores, flame.scores(embeds, logits, objectness), atol=1e-5)
                     checked = True
-                    for name, scores in scored.items():
-                        b, sc, lab = select_detections(boxes, scores, threshold=0.0)
+                    for name, (scores, b_view) in scored.items():
+                        b_img = map_boxes(view, b_view, im.width, im.height, inverse=True)
+                        b, sc, lab = select_detections(b_img, scores, threshold=0.0)
                         rows = torch.cat([torch.full_like(sc[:, None], float(s["image_id"])), lab[:, None].float(),
                                           b, sc[:, None], torch.full_like(sc[:, None], float(v_idx))], 1)
                         chunks[(name, view)].append(rows.double().cpu().numpy())
@@ -317,7 +399,9 @@ def main() -> None:
     print(f"\n=== summary: DIOR test, OWLv2 {args.model_size}, mean over seeds {args.seeds} ===")
     print(f"{'scorer':<26s} {'tta':<9s} {'mAP':>7s} {'small':>7s} {'shared':>7s} {'DIOR-only':>9s} {'spread':>7s}")
     summary = {}
-    variants = ["zero-shot"] + [f"{sv}_a{alpha:g}" for sv in args.support_views for alpha in args.alphas]
+    suffixes = ["_A", "_B", "_C"] if args.stack else [""]
+    variants = (([] if args.no_zero_shot else ["zero-shot"])
+                + [f"{sv}_a{alpha:g}{suf}" for sv in args.support_views for alpha in args.alphas for suf in suffixes])
     for variant in variants:
         members = ["zero-shot"] if variant == "zero-shot" else [f"flame_s{seed}_{variant}" for seed in args.seeds]
         for vs in sets:
@@ -331,6 +415,9 @@ def main() -> None:
                 "dior_only_per_seed": [r["groups"]["DIOR-only"] for r in rs],
                 "map_per_seed": maps,
             }
+            if args.stack:
+                row["map_75"] = float(np.mean([r["overall"]["map_75"] for r in rs]))
+                row["map_75_per_seed"] = [r["overall"]["map_75"] for r in rs]
             summary[f"{variant}|{vs}"] = row
             print(f"{variant:<26s} {vs:<9s} {row['map']:>7.4f} {row['map_small']:>7.4f} {row['shared']:>7.4f} "
                   f"{row['dior_only']:>9.4f} {max(maps) - min(maps):>7.4f}")
@@ -346,7 +433,9 @@ def main() -> None:
         payload = {"model_size": args.model_size, "tensorrt": args.tensorrt, "seeds": args.seeds,
                    "support_images": args.support_images, "support_views": args.support_views,
                    "alphas": args.alphas, "tta": args.tta, "limit": args.limit, "wbf_iou": WBF_IOU,
-                   "eval_seconds": elapsed, "summary": summary, "results": results}
+                   "eval_seconds": elapsed, "stack": args.stack, "checkpoint": args.checkpoint,
+                   "support_shots": args.support_shots,
+                   "stack_power": args.stack_power, "stack_negatives": args.stack_negatives, "summary": summary, "results": results}
         path = Path(args.save_metrics)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(finite(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")
