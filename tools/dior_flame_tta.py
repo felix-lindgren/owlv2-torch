@@ -242,6 +242,8 @@ def main() -> None:
     p.add_argument("--alphas", type=float, nargs="+", default=[8.0])
     p.add_argument("--tta", default="d4", choices=list(VIEW_SETS), help="Largest eval view set; smaller ones are nested.")
     p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--eval-split", default=None,
+                   help="Split to evaluate instead of test (e.g. validation, to select settings off the test split).")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--fuse-workers", type=int, default=8)
@@ -266,7 +268,7 @@ def main() -> None:
 
     dataset_id, eval_split, box_format, template = DATASETS["dior"]
     train = load_dataset(dataset_id, split="train")
-    test = load_dataset(dataset_id, split=eval_split)
+    test = load_dataset(dataset_id, split=args.eval_split or eval_split)
     if args.limit is not None:
         test = test.select(range(min(args.limit, len(test))))
     names: list[str] = test.features["objects"]["category"].feature.names
@@ -396,7 +398,7 @@ def main() -> None:
             results[f"{s}|{vs}"] = {"overall": overall, **breakdown}
 
     # Summary: mean over support seeds for each (support views, alpha, view set).
-    print(f"\n=== summary: DIOR test, OWLv2 {args.model_size}, mean over seeds {args.seeds} ===")
+    print(f"\n=== summary: DIOR {args.eval_split or eval_split}, OWLv2 {args.model_size}, mean over seeds {args.seeds} ===")
     print(f"{'scorer':<26s} {'tta':<9s} {'mAP':>7s} {'small':>7s} {'shared':>7s} {'DIOR-only':>9s} {'spread':>7s}")
     summary = {}
     suffixes = ["_A", "_B", "_C"] if args.stack else [""]
@@ -434,7 +436,7 @@ def main() -> None:
                    "support_images": args.support_images, "support_views": args.support_views,
                    "alphas": args.alphas, "tta": args.tta, "limit": args.limit, "wbf_iou": WBF_IOU,
                    "eval_seconds": elapsed, "stack": args.stack, "checkpoint": args.checkpoint,
-                   "support_shots": args.support_shots,
+                   "support_shots": args.support_shots, "eval_split": args.eval_split or eval_split,
                    "stack_power": args.stack_power, "stack_negatives": args.stack_negatives, "summary": summary, "results": results}
         path = Path(args.save_metrics)
         path.parent.mkdir(parents=True, exist_ok=True)
