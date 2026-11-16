@@ -60,6 +60,7 @@ TRANSPOSES = {
 }
 VIEW_SETS = {
     "identity": ("identity",),
+    "hflip": ("identity", "hflip"),  # upright photos, where rotations are off-distribution
     "rot": ("identity", "rot90", "rot180", "rot270"),
     "d4": ("identity", "rot90", "rot180", "rot270", "hflip", "vflip", "transpose", "transverse"),
 }
@@ -238,10 +239,13 @@ def main() -> None:
     p.add_argument("--tensorrt", action="store_true", help="Run the vision tower as a TensorRT engine.")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2], help="FLAME support draws.")
     p.add_argument("--support-images", type=int, default=5)
-    p.add_argument("--support-views", nargs="+", default=["none", "rot"], choices=["none", "rot", "d4"])
+    p.add_argument("--support-views", nargs="+", default=["none", "rot"], choices=["none", "hflip", "rot", "d4"])
     p.add_argument("--alphas", type=float, nargs="+", default=[8.0])
     p.add_argument("--tta", default="d4", choices=list(VIEW_SETS), help="Largest eval view set; smaller ones are nested.")
     p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--dataset", default="dior", choices=sorted(DATASETS))
+    p.add_argument("--eval-image-ids", default=None,
+                   help="JSON list of image ids: evaluate only these images of the split (e.g. a held-out part of train).")
     p.add_argument("--eval-split", default=None,
                    help="Split to evaluate instead of test (e.g. validation, to select settings off the test split).")
     p.add_argument("--batch-size", type=int, default=8)
@@ -266,9 +270,13 @@ def main() -> None:
                    help="COCO export train_text.py drew its shots from.")
     args = p.parse_args()
 
-    dataset_id, eval_split, box_format, template = DATASETS["dior"]
+    dataset_id, eval_split, box_format, template = DATASETS[args.dataset]
     train = load_dataset(dataset_id, split="train")
     test = load_dataset(dataset_id, split=args.eval_split or eval_split)
+    if args.eval_image_ids:
+        wanted = set(json.loads(Path(args.eval_image_ids).read_text()))
+        test = test.select([i for i, image_id in enumerate(test["image_id"]) if int(image_id) in wanted])
+        assert len(test) == len(wanted), f"{len(wanted) - len(test)} of --eval-image-ids are not in the split"
     if args.limit is not None:
         test = test.select(range(min(args.limit, len(test))))
     names: list[str] = test.features["objects"]["category"].feature.names
@@ -394,11 +402,11 @@ def main() -> None:
         for vs in sets:
             records = to_records(fused[(s, vs)])
             overall = coco_eval_with_custom_sizes(gt, records, names, title=f"{args.model_size} {s} tta={vs}")
-            breakdown = report_per_class("dior", names, {s: per_class_ap(gt, records)})[s]
+            breakdown = report_per_class(args.dataset, names, {s: per_class_ap(gt, records)})[s]
             results[f"{s}|{vs}"] = {"overall": overall, **breakdown}
 
     # Summary: mean over support seeds for each (support views, alpha, view set).
-    print(f"\n=== summary: DIOR {args.eval_split or eval_split}, OWLv2 {args.model_size}, mean over seeds {args.seeds} ===")
+    print(f"\n=== summary: {args.dataset} {args.eval_split or eval_split}, OWLv2 {args.model_size}, mean over seeds {args.seeds} ===")
     print(f"{'scorer':<26s} {'tta':<9s} {'mAP':>7s} {'small':>7s} {'shared':>7s} {'DIOR-only':>9s} {'spread':>7s}")
     summary = {}
     suffixes = ["_A", "_B", "_C"] if args.stack else [""]
@@ -412,9 +420,9 @@ def main() -> None:
             row = {
                 "map": float(np.mean(maps)),
                 "map_small": float(np.mean([r["overall"]["map_small"] for r in rs])),
-                "shared": float(np.mean([r["groups"]["shared with DOTA"] for r in rs])),
-                "dior_only": float(np.mean([r["groups"]["DIOR-only"] for r in rs])),
-                "dior_only_per_seed": [r["groups"]["DIOR-only"] for r in rs],
+                "shared": float(np.mean([r["groups"].get("shared with DOTA", float("nan")) for r in rs])),
+                "dior_only": float(np.mean([r["groups"].get("DIOR-only", float("nan")) for r in rs])),
+                "dior_only_per_seed": [r["groups"].get("DIOR-only", float("nan")) for r in rs],
                 "map_per_seed": maps,
             }
             if args.stack:
@@ -436,7 +444,8 @@ def main() -> None:
                    "support_images": args.support_images, "support_views": args.support_views,
                    "alphas": args.alphas, "tta": args.tta, "limit": args.limit, "wbf_iou": WBF_IOU,
                    "eval_seconds": elapsed, "stack": args.stack, "checkpoint": args.checkpoint,
-                   "support_shots": args.support_shots, "eval_split": args.eval_split or eval_split,
+                   "support_shots": args.support_shots, "eval_split": args.eval_split or eval_split, "dataset": args.dataset,
+                   "eval_image_ids": args.eval_image_ids,
                    "stack_power": args.stack_power, "stack_negatives": args.stack_negatives, "summary": summary, "results": results}
         path = Path(args.save_metrics)
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -114,6 +114,10 @@ def main() -> None:
     p.add_argument("--val-scorer", help="Its name in the validation dump (default --scorer).")
     p.add_argument("--precision", type=float, default=0.8)
     p.add_argument("--min-tp", type=int, default=5, help="Hits a class needs above its threshold on validation.")
+    p.add_argument("--min-fallback-precision", type=float, default=0.0,
+                   help="A class that never reaches --precision and whose best precision is below this gets no "
+                        "targets: its detections above the ignore threshold all become ignore boxes, so it is "
+                        "learned from the shots only and not trained as background on pseudo images.")
     p.add_argument("--global-threshold", type=float, help="One threshold for every class instead of --val-dump.")
     p.add_argument("--shot-thresholds", action="store_true",
                    help="Per-class thresholds from the labeller's own detections on the shot images (no validation "
@@ -125,6 +129,9 @@ def main() -> None:
     p.add_argument("--train-annotations", default="/mnt/datasets/sat/dior_coco/train/annotations.json")
     p.add_argument("--train-images", default="/mnt/datasets/sat/dior_coco/train/images")
     p.add_argument("--val-annotations", default="/mnt/datasets/sat/dior_coco/validation/annotations.json")
+    p.add_argument("--pool-ids", default=None,
+                   help="JSON list of image ids the dump covers, when it is a subset of train: the output keeps only "
+                        "these and the shot images.")
     p.add_argument("--shots", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--min-box-size", type=float, default=2.0)
@@ -145,6 +152,9 @@ def main() -> None:
 
     shots = shot_image_ids(Path(args.train_annotations), Path(args.train_images), args.shots, args.seed)
     rows = fused(args.dump, args.scorer, args.tta)
+    all_ids = {im["id"] for im in train["images"]}
+    pool = set(json.loads(Path(args.pool_ids).read_text())) if args.pool_ids else all_ids
+    outside = (all_ids - pool) | shots  # images whose labels the diagnostics below must not count
     if args.shot_thresholds:
         not_shots = {im["id"] for im in train["images"]} - shots
         matched, n_gt = match(rows, train, skip_images=not_shots)
@@ -154,12 +164,14 @@ def main() -> None:
                        else args.ignore_ratio for th in thresholds])[rows[:, 1].astype(int)]
     wh = rows[:, 4:6] - rows[:, 2:4]
     keep = (rows[:, 6] >= ratios * t) & (wh.min(1) >= args.min_box_size) & ~np.isin(rows[:, 0].astype(int), list(shots))
-    is_target = rows[:, 6] >= t
+    no_targets = np.array([th["fallback"] and th.get("precision", 1.0) < args.min_fallback_precision
+                           for th in thresholds])
+    is_target = (rows[:, 6] >= t) & ~no_targets[rows[:, 1].astype(int)]
 
     # Quality against the real train labels (diagnostic only; nothing is selected on it).
     target_rows = rows[keep & is_target]
-    matched_train, n_gt_train = match(target_rows, train, skip_images=shots)
-    ignore_matched, _ = match(rows[keep & ~is_target], train, skip_images=shots)
+    matched_train, n_gt_train = match(target_rows, train, skip_images=outside)
+    ignore_matched, _ = match(rows[keep & ~is_target], train, skip_images=outside)
     print(f"{'class':<26s} {'thr':>6s} {'val P':>6s} {'val R':>6s} {'targets':>8s} {'train P':>8s} {'train R':>8s} {'ignore':>7s}")
     for c, name in enumerate(names):
         sel = matched_train[:, 0] == c
@@ -167,12 +179,13 @@ def main() -> None:
         th = thresholds[c]
         print(f"{name:<26s} {th['threshold']:>6.3f} {th.get('precision', float('nan')):>6.2f} {th.get('recall', float('nan')):>6.2f} "
               f"{int(sel.sum()):>8d} {tp / max(sel.sum(), 1):>8.2f} {tp / max(n_gt_train[c], 1):>8.2f} "
-              f"{int((ignore_matched[:, 0] == c).sum()):>7d}{'  (fallback)' if th['fallback'] else ''}")
+              f"{int((ignore_matched[:, 0] == c).sum()):>7d}{'  (fallback)' if th['fallback'] else ''}{', no targets' if no_targets[c] else ''}")
     tp = matched_train[:, 2].sum()
     print(f"{'all':<26s} {'':>6s} {'':>6s} {'':>6s} {len(matched_train):>8d} {tp / max(len(matched_train), 1):>8.2f} "
           f"{tp / n_gt_train.sum():>8.2f} {len(ignore_matched):>7d}")
 
-    images = [dict(im, stream="category_centered" if im["id"] in shots else "uniform") for im in train["images"]]
+    images = [dict(im, stream="category_centered" if im["id"] in shots else "uniform") for im in train["images"]
+              if im["id"] in pool or im["id"] in shots]
     annotations = [a for a in train["annotations"] if a["image_id"] in shots]
     n_human = len(annotations)
     next_id = max(a["id"] for a in train["annotations"]) + 1
@@ -186,8 +199,8 @@ def main() -> None:
     info = {"description": "Pseudo-labels from a dior_flame_tta.py dump (tools/dior_pseudo_from_dump.py)",
             "date_created": datetime.datetime.now().isoformat(timespec="seconds"),
             "labeller": {k: getattr(args, k) for k in ("dump", "scorer", "tta", "val_dump", "val_scorer", "precision",
-                                                       "min_tp", "global_threshold", "shot_thresholds", "ignore_ratio", "weak_recall",
-                                                       "weak_ignore_ratio", "shots", "seed")},
+                                                       "min_tp", "min_fallback_precision", "global_threshold", "shot_thresholds", "ignore_ratio", "weak_recall",
+                                                       "weak_ignore_ratio", "pool_ids", "shots", "seed")},
             "thresholds": dict(zip(names, thresholds))}
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_text(json.dumps({"info": info, "licenses": [], "images": images, "annotations": annotations,
