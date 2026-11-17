@@ -50,6 +50,15 @@ def fused(dump_path: str, scorer: str, tta: str) -> np.ndarray:
                                      for i, v in enumerate(views)]), len(views))
 
 
+def sam_blended(refined_path: str, scorer: str, blend: float) -> np.ndarray:
+    """Fused rows from a ``dior_sam_boxes.py refine`` file, boxes blended toward SAM's by ``blend``."""
+    refined = np.load(refined_path)
+    assert str(refined["scorer"]) == scorer, f"{refined_path} was refined from {refined['scorer']}, not {scorer}"
+    rows = refined["rows"][:, :7].copy()
+    rows[:, 2:6] = (1 - blend) * rows[:, 2:6] + blend * refined["rows"][:, 7:11]
+    return rows
+
+
 def match(rows: np.ndarray, coco: dict, skip_images: set[int] = frozenset()):
     """Per detection (not on ``skip_images``): label, score, true positive at IoU 0.5; and the ground-truth count per class."""
     gt = defaultdict(list)
@@ -135,6 +144,11 @@ def main() -> None:
     p.add_argument("--shots", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--min-box-size", type=float, default=2.0)
+    p.add_argument("--refined", default=None,
+                   help="dior_sam_boxes.py refine file of --dump: take the fused rows from it, boxes blended toward "
+                        "SAM's by --sam-blend.")
+    p.add_argument("--val-refined", default=None, help="The same for --val-dump (thresholds match blended boxes).")
+    p.add_argument("--sam-blend", type=float, default=0.75)
     p.add_argument("--output", required=True)
     args = p.parse_args()
     if sum([args.val_dump is not None, args.global_threshold is not None, args.shot_thresholds]) != 1:
@@ -145,13 +159,15 @@ def main() -> None:
     assert [c["id"] for c in sorted(train["categories"], key=lambda c: c["id"])] == list(range(len(names)))
     if args.val_dump:
         val = json.loads(Path(args.val_annotations).read_text())
-        matched, n_gt = match(fused(args.val_dump, args.val_scorer or args.scorer, args.tta), val)
+        matched, n_gt = match(sam_blended(args.val_refined, args.val_scorer or args.scorer, args.sam_blend) if args.val_refined
+                           else fused(args.val_dump, args.val_scorer or args.scorer, args.tta), val)
         thresholds = class_thresholds(matched, n_gt, args.precision, args.min_tp)
     elif args.global_threshold is not None:
         thresholds = [{"threshold": args.global_threshold, "fallback": False} for _ in names]
 
     shots = shot_image_ids(Path(args.train_annotations), Path(args.train_images), args.shots, args.seed)
-    rows = fused(args.dump, args.scorer, args.tta)
+    rows = (sam_blended(args.refined, args.scorer, args.sam_blend) if args.refined
+            else fused(args.dump, args.scorer, args.tta))
     all_ids = {im["id"] for im in train["images"]}
     pool = set(json.loads(Path(args.pool_ids).read_text())) if args.pool_ids else all_ids
     outside = (all_ids - pool) | shots  # images whose labels the diagnostics below must not count
