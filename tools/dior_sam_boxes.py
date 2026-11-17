@@ -75,8 +75,8 @@ class SamBoxes:
         return tight, out.iou_scores.float().reshape(-1).cpu()
 
 
-def dior(split: str | None = None):
-    dataset_id, eval_split, box_format, _ = DATASETS["dior"]
+def dior(split: str | None = None, dataset: str = "dior"):
+    dataset_id, eval_split, box_format, _ = DATASETS[dataset]
     test = load_dataset(dataset_id, split=split or eval_split)
     names: list[str] = test.features["objects"]["category"].feature.names
     return dataset_id, test, box_format, names
@@ -87,7 +87,7 @@ def refine(args) -> None:
     views = VIEW_SETS[args.tta]
     rows = fuse_rows(np.concatenate([np.c_[dump[f"{args.scorer}|{v}"][:, :7], np.full(len(dump[f"{args.scorer}|{v}"]), i)]
                                      for i, v in enumerate(views)]), len(views))
-    _, test, _, _ = dior(args.split)
+    _, test, _, _ = dior(args.split, args.dataset)
     index = {int(i): n for n, i in enumerate(test["image_id"])}
     image_ids = np.unique(rows[:, 0]).astype(int)
     if args.limit:
@@ -109,7 +109,7 @@ def refine(args) -> None:
 
 def shots(args) -> None:
     """Per class: IoU to the ground truth of a jittered box, and of SAM's box prompted with it."""
-    dataset_id, test, box_format, names = dior()
+    dataset_id, test, box_format, names = dior(dataset=args.dataset)
     train = load_dataset(dataset_id, split="train")
     support = shot_support(train, {c: c for c in range(len(names))}, box_format, args.shots_annotations,
                            args.support_shots, args.seed)
@@ -153,7 +153,7 @@ def shots(args) -> None:
 
 
 def evaluate(args) -> None:
-    _, test, box_format, names = dior(args.split)
+    _, test, box_format, names = dior(args.split, args.dataset)
     rows = np.load(args.refined)["rows"]
     gt = coco_gt(test, box_format, {c: c for c in range(len(names))}, names)
     image_ids = set(np.unique(rows[:, 0]).astype(int).tolist())
@@ -167,7 +167,9 @@ def evaluate(args) -> None:
         return out
 
     everything = np.ones(len(rows), dtype=bool)
-    variants = {"original": variant(~everything), "sam all": variant(everything), "blend 0.5 all": variant(everything, 0.5)}
+    variants = {"original": variant(~everything), "sam all": variant(everything)}
+    for b in args.blends:
+        variants[f"blend {b:g} all"] = variant(everything, b)
     for thr in args.sam_iou:
         variants[f"sam all, iou>={thr:g}"] = variant(rows[:, 11] >= thr)
     subsets = {}
@@ -178,7 +180,8 @@ def evaluate(args) -> None:
     for label, subset in subsets.items():
         in_subset = np.isin(rows[:, 1].astype(int), [names.index(n) for n in subset])
         variants[f"sam {label}"] = variant(in_subset)
-        variants[f"blend 0.5 {label}"] = variant(in_subset, 0.5)
+        for b in args.blends:
+            variants[f"blend {b:g} {label}"] = variant(in_subset, b)
         for thr in args.sam_iou:
             variants[f"sam {label}, iou>={thr:g}"] = variant(in_subset & (rows[:, 11] >= thr))
 
@@ -239,6 +242,9 @@ def main() -> None:
     e.add_argument("--shots-json", default=None)
     e.add_argument("--sam-iou", type=float, nargs="*", default=[])
     e.add_argument("--save-metrics", default=None)
+    e.add_argument("--blends", type=float, nargs="+", default=[0.5], help="Blend weights of the SAM box to evaluate.")
+    for sp in (r, s, e):
+        sp.add_argument("--dataset", default="dior", choices=sorted(DATASETS))
     args = p.parse_args()
     {"refine": refine, "shots": shots, "eval": evaluate}[args.command](args)
 
