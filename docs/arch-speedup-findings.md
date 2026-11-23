@@ -452,6 +452,64 @@ queries, square / 4:3.
 - For large: padding drop plus multi-label for natural images, no blur, and
   812 as the speed knob.
 
+### Spatial coverage at a fixed token budget
+
+On 2026-11-21 we compared the bundled base block-4 scorer's global top-k
+with a local ranking bonus on COCO mini500. On the cropped patch grid,
+take the highest-priority patch in each non-overlapping 2×2 cell (include
+partial cells at the edges). Add 1.0 to its priority, then apply the usual
+global top-k. The 16 register patches receive their usual priority boost
+before this step. A cell winner can still fall below the global cutoff.
+
+Both policies used compiled fp16 torch on the RTX 5070 Ti, batch 1, a 960 px
+canvas, padding drop, blur 0.5 and multi-label scoring. Each pair used
+identical token counts per image, capped at the size of the cropped grid.
+The bonus affects only ranking and requires no scorer training.
+
+| Full-grid keep | Ranking | Mean patches kept | AP | AP small | AP medium | AP large |
+|---|---|---:|---:|---:|---:|---:|
+| 40% | Global | 1439.0 | 0.5066 | 0.3395 | 0.5597 | 0.6469 |
+| 40% | Local bonus | 1439.0 | 0.5121 | 0.3390 | 0.5713 | 0.6624 |
+| 60% | Global | 2147.9 | 0.5180 | 0.3436 | 0.5611 | 0.6771 |
+| 60% | Local bonus | 2147.9 | 0.5189 | 0.3441 | 0.5672 | 0.6768 |
+
+We then froze the bonus at +1.0 and evaluated on the 4,500 COCO val2017
+image IDs outside mini500 and all 3,463 images in the local DIOR test
+export (HichTala/dior). COCO used the mini500 settings. DIOR used 80%
+keep, zero blur, one class per token and the prompt
+`a satellite photo of {name}`. Both used top 300 detections and standard
+COCO box AP at maxDets 100. Both policies kept exactly the same number
+of patches on each image. Deltas below use unrounded AP.
+
+| Holdout | Keep | Mean patches kept | Global AP | Bonus AP | Δ AP | Δ small | Δ medium | Δ large |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| COCO 4500 | 40% | 1439.3 | 0.45464 | 0.46152 | +0.00688 | +0.00267 | +0.00493 | +0.01003 |
+| COCO 4500 | 60% | 2148.7 | 0.46989 | 0.47027 | +0.00037 | −0.00056 | +0.00080 | +0.00085 |
+| DIOR test | 80% | 2880.0 | 0.06680 | 0.06747 | +0.00068 | +0.00018 | +0.00037 | +0.00045 |
+
+Mean latency in ms/image on the RTX 5070 Ti, batch 1, using the same
+experimental path as the AP runs. Both arms compiled the encoder prefix
+and tail and selected an exact top-k between them. Queries were encoded
+once. Each dataset contributed 64 random images (seed 743), warmed with
+both policies. Each image ran six timed pairs per budget and scope, with
+crossover order balanced and CUDA synchronized at the timing boundaries.
+
+| Holdout | Keep | Detector global | Detector bonus | Pipeline global | Pipeline bonus |
+|---|---:|---:|---:|---:|---:|
+| COCO 4500 | 40% | 6.083 | 6.090 | 6.825 | 6.830 |
+| COCO 4500 | 60% | 7.486 | 7.493 | 8.237 | 8.240 |
+| DIOR test | 80% | 10.587 | 10.593 | 11.367 | 11.373 |
+
+Detector timing starts with preprocessed pixels on the GPU and ends after
+the detection heads. Pipeline timing starts with a decoded PIL image and
+includes GPU preprocessing, box conversion, top-300 selection and transfer
+of boxes, labels and scores to the CPU. The detector cost of the bonus
+was 6–7 µs/image. On COCO the pipeline difference was smaller than the
+measurement variability (paired image-bootstrap 95% intervals of −71 to
++81 µs at 40% and −76 to +82 µs at 60%). On DIOR the interval was +4 to
++9 µs. The largest accuracy gain was at 40% on COCO, particularly for
+large objects.
+
 ## Recommendations
 
 1. **Adopt learned token pruning with a per-image threshold.** All three prune

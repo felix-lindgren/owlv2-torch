@@ -473,6 +473,12 @@ def select_tokens(priority, prune):
     floor = prune.get("min_keep")
     floor = count(prune["keep"] if floor is None else floor)
     need = (priority > prune["threshold"]).sum(1).clamp(floor, num_patches)
+    if priority.shape[0] == 1:
+        # One image has no batch padding. Only its kept count needs a host sync.
+        width = int(need[0])
+        if width == num_patches:
+            return torch.arange(width, device=priority.device)[None], None
+        return priority.topk(width, dim=1).indices.sort(dim=1).values, None
     width = int(need.max())
     order = priority.topk(width, dim=1).indices
     valid = torch.arange(width, device=priority.device)[None] < need[:, None]
