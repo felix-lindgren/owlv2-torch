@@ -1265,8 +1265,22 @@ def main() -> None:
         help="Engine from tools/arch_speedup/export_pruned.py (tower + heads, pruning baked in); "
         "combine with --pad-drop for padding-free inputs.",
     )
+    parser.add_argument(
+        "--student-checkpoint", type=Path, default=None,
+        help="Distilled student tower from tools/distill/train_distill.py (OwlV2Student: the student "
+        "replaces the vision tower; text tower, heads and preprocessing are OWLv2's).",
+    )
+    parser.add_argument("--student-no-ema", action="store_true",
+                        help="Use the raw student weights even when the checkpoint holds an EMA.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
+    if args.student_checkpoint is not None and (
+        args.tensorrt or args.checkpoint or args.prune_scorer or args.trt_detector_engine
+    ):
+        raise SystemExit("--student-checkpoint replaces the vision tower; drop --tensorrt/--checkpoint/"
+                         "--prune-scorer/--trt-detector-engine.")
+    if args.student_checkpoint is not None:
+        args.model_size = args.model_size or "base"
     if args.trt_detector_engine is not None and (args.tensorrt or args.prune_scorer or args.checkpoint):
         raise SystemExit("--trt-detector-engine already holds the tower, heads and pruning of the "
                          "original weights; drop --tensorrt/--prune-scorer/--checkpoint.")
@@ -1310,15 +1324,26 @@ def main() -> None:
             "applied - the run would silently measure the pretrained tower. "
             "Drop --tensorrt for this checkpoint."
         )
-    model = build_owlv2_model(
-        args.model_size,
-        args.device,
-        tensorrt=args.tensorrt,
-        engine_path=args.trt_engine,
-        engine_dir=args.trt_engine_dir,
-        batch_size=args.batch_size,
-        allow_torch_fallback=args.trt_allow_fallback,
-    )
+    if args.student_checkpoint is not None:
+        from OWLv2torch.torch_version.distill import OwlV2Student
+
+        model = OwlV2Student.from_checkpoint(args.student_checkpoint, use_ema=not args.student_no_ema)
+        if model.model_type != args.model_size:
+            raise ValueError(f"Student checkpoint is for OWLv2-{model.model_type}, not --model-size {args.model_size}")
+        model = model.eval().to(args.device)
+        print(f"Student tower from {args.student_checkpoint} (step {model.checkpoint_step}, "
+              f"{model.distill_config['student']['backbone']} / {model.distill_config['student']['neck']}, "
+              f"EMA weights: {model.loaded_ema})")
+    else:
+        model = build_owlv2_model(
+            args.model_size,
+            args.device,
+            tensorrt=args.tensorrt,
+            engine_path=args.trt_engine,
+            engine_dir=args.trt_engine_dir,
+            batch_size=args.batch_size,
+            allow_torch_fallback=args.trt_allow_fallback,
+        )
     if checkpoint is not None:
         apply_text_checkpoint(model, checkpoint, wise_alpha=args.wise_alpha)
         print(f"Loaded fine-tuned weights from {args.checkpoint} (wise_alpha={args.wise_alpha})")
@@ -1400,6 +1425,7 @@ def main() -> None:
             "model_size": args.model_size,
             "tensorrt": args.tensorrt and getattr(model, "trt", None) is not None,
             "checkpoint": str(args.checkpoint) if args.checkpoint else None,
+            "student_checkpoint": str(args.student_checkpoint) if args.student_checkpoint else None,
             "wise_alpha": args.wise_alpha if args.checkpoint else None,
             "query_template": query_template,
             "alias_pooling": args.alias_pooling,
