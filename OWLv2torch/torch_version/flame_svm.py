@@ -15,6 +15,66 @@ from contextlib import contextmanager
 import torch
 
 
+def rbf_margin(svm, embeds):
+    """Score one fitted RBF head in its original standardized feature space."""
+    device = embeds.device
+    x = (embeds - svm["mean"].to(device)) / svm["std"].to(device)
+    sv = svm["vectors"].to(device)
+    distance = x.square().sum(1, keepdim=True) + sv.square().sum(1) - 2 * x @ sv.T
+    return torch.exp(-svm["gamma"] * distance.clamp_min(0)) @ svm["coef"].to(device) + svm["bias"]
+
+
+class RBFScorer:
+    """Prepare a fitted RBF bank for repeated scoring on one device."""
+
+    @torch.no_grad()
+    def __init__(self, svms, device):
+        self.num_classes = len(svms)
+        self.classes = tuple(c for c, svm in enumerate(svms) if svm is not None)
+        self.folded, self.direct = [], []
+        if not self.classes:
+            return
+
+        heads = [svms[c] for c in self.classes]
+        means = torch.stack([svm["mean"].to(device) for svm in heads])
+        self.reference = means.mean(0)
+        inverse_std = torch.stack([svm["std"].to(device).reciprocal() for svm in heads])
+        offsets = (means - self.reference) * inverse_std
+        gamma = means.new_tensor([svm["gamma"] for svm in heads])
+        # Large offsets in kernel units can cause cancellation for nearly constant
+        # channels. Score those heads in their own standardized space.
+        stable = (gamma * offsets.square().sum(1) <= 1) & inverse_std.square().isfinite().all(1)
+        variance_weights = []
+        for j, (c, svm, fold) in enumerate(zip(self.classes, heads, stable.tolist())):
+            if not fold:
+                head = {key: svm[key].to(device) for key in ("mean", "std", "vectors", "coef")}
+                self.direct.append((c, {**head, "gamma": svm["gamma"], "bias": svm["bias"]}))
+                continue
+            # In each head's scaled coordinates, distance(u, v)^2 expands
+            # into a weighted query norm, a fixed support norm and a dot product.
+            scale = inverse_std[j]
+            shifted = svm["vectors"].to(device) + offsets[j]
+            projection = (shifted * (-2 * scale)).T
+            self.folded.append((c, projection, shifted.square().sum(1), svm["coef"].to(device),
+                                svm["gamma"], svm["bias"]))
+            variance_weights.append(scale.square())
+        if self.folded:
+            self.inverse_variance = torch.stack(variance_weights, dim=1)
+
+    def __call__(self, embeds):
+        out = embeds.new_zeros((len(embeds), self.num_classes))
+        if self.folded:
+            centered = embeds - self.reference
+            query_norms = centered.square() @ self.inverse_variance
+            for j, (c, projection, support_norm, coef, gamma, bias) in enumerate(self.folded):
+                distance = torch.addmm(support_norm, centered, projection)
+                distance.add_(query_norms[:, j:j + 1]).clamp_min_(0).mul_(-gamma).exp_()
+                out[:, c] = distance @ coef + bias
+        for c, svm in self.direct:
+            out[:, c] = rbf_margin(svm, embeds)
+        return out
+
+
 @contextmanager
 def _kernel_precision(device):
     # A caller's autocast/TF32 settings must not change the SVM kernel.

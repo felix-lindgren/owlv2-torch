@@ -120,6 +120,7 @@ def main() -> None:
     p.add_argument("--scorers", nargs="+", required=True, help="Scorer names or regexes (full match) in the dump.")
     p.add_argument("--tta", default="rot", choices=list(VIEW_SETS))
     p.add_argument("--split", default=None, help="Split the dump was made on (default test).")
+    p.add_argument("--dataset", default="dior", choices=sorted(DATASETS), help="Dataset the dump was made on.")
     p.add_argument("--save-metrics", default=None)
     args = p.parse_args()
 
@@ -129,7 +130,7 @@ def main() -> None:
     if not scorers:
         raise SystemExit(f"No scorer matches {args.scorers}; the dump has {available}")
 
-    dataset_id, eval_split, box_format, _ = DATASETS["dior"]
+    dataset_id, eval_split, box_format, _ = DATASETS[args.dataset]
     test = load_dataset(dataset_id, split=args.split or eval_split)
     names: list[str] = test.features["objects"]["category"].feature.names
     gt = coco_gt(test, box_format, {c: c for c in range(len(names))}, names)

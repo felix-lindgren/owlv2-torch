@@ -40,7 +40,8 @@ from pathlib import Path
 
 
 def select_images(
-    coco: dict, num_images: int, min_images_per_class: int, seed: int
+    coco: dict, num_images: int, min_images_per_class: int, seed: int,
+    exclude: set[int] = frozenset(),
 ) -> list[int]:
     anns_by_image: dict[int, list[dict]] = defaultdict(list)
     for ann in coco["annotations"]:
@@ -49,7 +50,7 @@ def select_images(
     eligible = sorted(
         image_id
         for image_id, anns in anns_by_image.items()
-        if not any(ann.get("iscrowd", 0) for ann in anns)
+        if image_id not in exclude and not any(ann.get("iscrowd", 0) for ann in anns)
     )
     random.Random(seed).shuffle(eligible)
 
@@ -98,22 +99,30 @@ def main() -> None:
     parser.add_argument("--num-images", type=int, default=500)
     parser.add_argument("--min-images-per-class", type=int, default=5)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--exclude-annotations", type=Path, nargs="+", default=[],
+        help="Leave out the images of these subsets (same image IDs), e.g. a dev set disjoint from mini500.",
+    )
+    parser.add_argument("--description", help="Override the subset's info.description.")
     args = parser.parse_args()
 
     with args.annotations.open(encoding="utf-8") as handle:
         coco = json.load(handle)
 
+    exclude = {int(img["id"]) for path in args.exclude_annotations
+               for img in json.loads(path.read_text())["images"]}
     image_ids = select_images(
-        coco, args.num_images, args.min_images_per_class, args.seed
+        coco, args.num_images, args.min_images_per_class, args.seed, exclude
     )
     keep = set(image_ids)
     subset = {
         "info": {
             **coco.get("info", {}),
-            "description": (
+            "description": args.description or (
                 f"COCO val2017 general-domain mini set: {len(image_ids)} crowd-free "
                 f"images, every class in >= {args.min_images_per_class} images"
             ),
+            "excluded_subsets": [str(path) for path in args.exclude_annotations],
             "source": str(args.annotations),
             "seed": args.seed,
             "num_images": args.num_images,

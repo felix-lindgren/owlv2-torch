@@ -260,6 +260,11 @@ def main() -> None:
                         "view's boxes) and C (--stack-power / --stack-negatives, box head applied).")
     p.add_argument("--stack-power", type=float, default=0.5, help="Objectness power of configuration C.")
     p.add_argument("--stack-negatives", type=int, default=200, help="Hard and random negatives of configuration C.")
+    p.add_argument("--box-strengths", type=float, nargs="*", default=[],
+                   help="With --stack, also score B and C with the box head at these strengths (FLAME's default "
+                        "is 0.5; may exceed 1), named ..._B<s> / ..._C<s>.")
+    p.add_argument("--blur", type=float, default=0.0,
+                   help="set_preprocessing blur (0.5 for base on natural images, as benchmark_flame_dino's coco preset).")
     p.add_argument("--no-zero-shot", action="store_true", help="Skip the zero-shot scorer.")
     p.add_argument("--checkpoint", default=None,
                    help="train_text.py checkpoint to load (the 'zero-shot' scorer is then that model's text head).")
@@ -285,6 +290,8 @@ def main() -> None:
     queries = [class_name_to_query(n, template) for n in names]
 
     model = build_model(args)
+    if args.blur:  # Flame.proposal_features needs the full square grid, so no pad_drop here.
+        model.set_preprocessing(blur=args.blur)
     print(f"OWLv2 {args.model_size}, tower: {'TensorRT' if args.tensorrt else 'torch'}, "
           f"GPU {torch.cuda.get_device_name(torch.device(args.device))}")
     ref = Flame(model, queries, batch_size=args.batch_size)
@@ -324,16 +331,31 @@ def main() -> None:
                   f"{n_sv} support vectors, {time.perf_counter() - start:.1f}s")
             flames[f"s{seed}_{sv}"] = flame
 
-    # Scorer sources: name -> (fit key, Flame, objectness power, apply the box head).
+    def scaled_head(flame: Flame, strength: float):
+        """A copy of ``flame``'s box head at ``strength`` (BoxRefiner's constructor caps it at 1)."""
+        from OWLv2torch.torch_version.flame_boxes import BoxRefiner
+
+        head = BoxRefiner()
+        head.weight, head.stats = flame.box_refiner.weight, flame.box_refiner.stats
+        head.config = {**flame.box_refiner.config, "strength": strength}
+        return head
+
+    # Scorer sources: name -> (fit key, Flame, objectness power, box head or None).
     sources: dict[str, tuple] = {}
     for key in flames:
         for alpha in args.alphas:
             if not args.stack:
-                sources[f"flame_{key}_a{alpha:g}"] = (key, flames[key], 1.0, False)
+                sources[f"flame_{key}_a{alpha:g}"] = (key, flames[key], 1.0, None)
             else:
-                sources[f"flame_{key}_a{alpha:g}_A"] = (key, flames[key], 1.0, False)
-                sources[f"flame_{key}_a{alpha:g}_B"] = (key, flames[key], 1.0, True)
-                sources[f"flame_{key}_a{alpha:g}_C"] = (key + "_C", flame_c[key], args.stack_power, True)
+                sources[f"flame_{key}_a{alpha:g}_A"] = (key, flames[key], 1.0, None)
+                sources[f"flame_{key}_a{alpha:g}_B"] = (key, flames[key], 1.0, flames[key].box_refiner)
+                sources[f"flame_{key}_a{alpha:g}_C"] = (key + "_C", flame_c[key], args.stack_power,
+                                                        flame_c[key].box_refiner)
+                for strength in args.box_strengths:
+                    sources[f"flame_{key}_a{alpha:g}_B{strength:g}"] = (key, flames[key], 1.0,
+                                                                        scaled_head(flames[key], strength))
+                    sources[f"flame_{key}_a{alpha:g}_C{strength:g}"] = (key + "_C", flame_c[key], args.stack_power,
+                                                                        scaled_head(flame_c[key], strength))
     fit_flames = {key: flame for key, flame, _, _ in sources.values()}
     scorers = ([] if args.no_zero_shot else ["zero-shot"]) + list(sources)
     eval_views = VIEW_SETS[args.tta]
@@ -352,25 +374,26 @@ def main() -> None:
                 margins = {key: svm_margins(flame, all_embeds).split([len(prop[0]) for prop in proposals])
                            for key, flame in fit_flames.items()}
                 for i, (s, im, (embeds, visual, logits, objectness, boxes)) in enumerate(zip(batch, images, proposals)):
-                    refined_boxes: dict[int, torch.Tensor] = {}
+                    refined_boxes: dict[int, torch.Tensor] = {}  # by id(box head)
                     obj = torch.sigmoid(objectness)[:, None]
                     base = torch.sigmoid(logits) * obj
                     scored = {} if args.no_zero_shot else {"zero-shot": (base, boxes)}
-                    for name, (key, flame, power, use_head) in sources.items():
+                    for name, (key, flame, power, head) in sources.items():
                         margin = margins[key][i]
                         has = ~torch.isnan(margin[0])
                         alpha = float(name.split("_a")[-1].split("_")[0])
                         weight = obj if power == 1 else obj.pow(power)
                         scores = torch.sigmoid(logits) * weight
                         scores[:, has] = torch.sigmoid(logits[:, has] + alpha * margin[:, has]) * weight
-                        if use_head:
-                            if id(flame) not in refined_boxes:
-                                refined_boxes[id(flame)] = flame.refine_boxes(visual, boxes)
-                            scored[name] = (scores, refined_boxes[id(flame)])
+                        if head is not None:
+                            if id(head) not in refined_boxes:
+                                refined_boxes[id(head)] = head(visual, boxes)
+                            scored[name] = (scores, refined_boxes[id(head)])
                         else:
                             scored[name] = (scores, boxes)
                         if not checked and flame.alpha == alpha:
-                            assert torch.allclose(scores, flame.scores(embeds, logits, objectness), atol=1e-5)
+                            # Flame.scores uses the folded RBF scorer: margins agree to ~2e-5 in fp32.
+                            assert torch.allclose(scores, flame.scores(embeds, logits, objectness), atol=1e-4)
                     checked = True
                     for name, (scores, b_view) in scored.items():
                         b_img = map_boxes(view, b_view, im.width, im.height, inverse=True)
@@ -409,7 +432,7 @@ def main() -> None:
     print(f"\n=== summary: {args.dataset} {args.eval_split or eval_split}, OWLv2 {args.model_size}, mean over seeds {args.seeds} ===")
     print(f"{'scorer':<26s} {'tta':<9s} {'mAP':>7s} {'small':>7s} {'shared':>7s} {'DIOR-only':>9s} {'spread':>7s}")
     summary = {}
-    suffixes = ["_A", "_B", "_C"] if args.stack else [""]
+    suffixes = (["_A", "_B", "_C"] + [f"_{c}{s:g}" for s in args.box_strengths for c in "BC"]) if args.stack else [""]
     variants = (([] if args.no_zero_shot else ["zero-shot"])
                 + [f"{sv}_a{alpha:g}{suf}" for sv in args.support_views for alpha in args.alphas for suf in suffixes])
     for variant in variants:
@@ -446,7 +469,8 @@ def main() -> None:
                    "eval_seconds": elapsed, "stack": args.stack, "checkpoint": args.checkpoint,
                    "support_shots": args.support_shots, "eval_split": args.eval_split or eval_split, "dataset": args.dataset,
                    "eval_image_ids": args.eval_image_ids,
-                   "stack_power": args.stack_power, "stack_negatives": args.stack_negatives, "summary": summary, "results": results}
+                   "stack_power": args.stack_power, "stack_negatives": args.stack_negatives,
+                   "box_strengths": args.box_strengths, "blur": args.blur, "summary": summary, "results": results}
         path = Path(args.save_metrics)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(finite(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")

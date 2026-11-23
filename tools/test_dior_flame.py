@@ -38,6 +38,7 @@ from tqdm import tqdm
 from OWLv2torch import OwlV2
 from OWLv2torch.torch_version.flame import Flame, select_detections
 from ovd_eval import (
+    AERIAL_QUERY_TEMPLATE,
     FASHIONPEDIA_DATASET_ID,
     PHOTO_QUERY_TEMPLATE,
     SATELLITE_QUERY_TEMPLATE,
@@ -50,6 +51,11 @@ from ovd_eval import (
 DATASETS = {
     "dior": ("HichTala/dior", "test", "xywh", SATELLITE_QUERY_TEMPLATE),
     "fashionpedia": (FASHIONPEDIA_DATASET_ID, "val", "xyxy", PHOTO_QUERY_TEMPLATE),
+    # 1024 px tiles of the scene-split MAVREC aerial subset; built by tools/make_mavrec_tiles.py.
+    "mavrec": ("/mnt/datasets/uav/MAVREC/flame_tiles1024_scene025", "test", "xywh", AERIAL_QUERY_TEMPLATE),
+    # val2017: test = mini500, validation = dev300, train = the rest; built by tools/make_coco_flame_split.py.
+    # Template as benchmark_flame_dino.py's coco preset.
+    "coco": ("/mnt/datasets/coco/flame_val2017_split", "test", "xywh", "a photo of a {name}"),
 }
 
 # DIOR classes DOTA (v1.0 and v1.5) also labels: its small/large vehicle are DIOR's

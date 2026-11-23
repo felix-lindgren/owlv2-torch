@@ -32,6 +32,8 @@ from torchvision.ops import batched_nms
 
 from OWLv2torch.utils.tokenizer import tokenize
 
+from .flame_svm import RBFScorer, fit_rbf, rbf_margin
+
 
 @dataclass
 class Candidate:
@@ -154,6 +156,7 @@ class Flame:
         # Per query: (embeddings, targets) of every labelled proposal.
         self.examples: list[list[tuple[torch.Tensor, ...]]] = [[] for _ in self.queries]
         self.svms: list[dict | None] = [None] * len(self.queries)
+        self._rbf_scorer_cache = None
         self.refiner = None
         self.refiner_config = None
         self.box_refiner = None
@@ -388,6 +391,7 @@ class Flame:
 
         Queries without positive and negative labels retain zero-shot scores.
         """
+        self._rbf_scorer_cache = None
         self.ape_indices = None
         if self.ape_channels is not None:
             if self.feature_source != "class":
@@ -424,8 +428,6 @@ class Flame:
                 variance = float(z.double().var(correction=0))
                 gamma = 1.0 / (z.shape[1] * variance) if variance else 1.0
                 if self.svm_backend == "torch":
-                    from .flame_svm import fit_rbf
-
                     fitted = fit_rbf(z, y, gamma=gamma, c=self.svm_c, device=self.device,
                                      max_iter=self.svm_max_iter, tol=self.svm_tol,
                                      cache_size_mb=self.svm_cache_size_mb,
@@ -524,25 +526,56 @@ class Flame:
         """Apply the optional box head to cached proposals, or return original boxes."""
         return boxes if self.box_refiner is None else self.box_refiner(visual_feats, boxes)
 
+    def _rbf_scorer(self, embeds):
+        if (self.svm_backend != "torch" or embeds.device.type != "cuda" or embeds.dtype != torch.float32
+                or torch.is_autocast_enabled() or len(self.svms) != len(self.queries)):
+            return None
+        grad = torch.is_grad_enabled()
+        if grad and embeds.requires_grad:
+            return None
+
+        # Some callers replace heads directly. Track the tensors and their versions
+        # so a fitted or edited bank cannot reuse stale device-side weights.
+        state, sources = [], []
+        for svm in self.svms:
+            if svm is None:
+                state.append(None)
+                continue
+            if svm.get("backend") not in (None, "torch"):
+                return None
+            params = [svm[name] for name in ("mean", "std", "vectors", "coef")]
+            if any(t.dtype != torch.float32 or t.is_inference() or (grad and t.requires_grad) for t in params):
+                return None
+            sources.extend(params)
+            state.append((svm["gamma"], svm["bias"], tuple((id(t), t._version) for t in params)))
+        key = (embeds.device, tuple(state))
+        cache = self._rbf_scorer_cache
+        if cache is None or cache[0] != key:
+            # Keep the keyed tensors alive so their object IDs cannot be reused.
+            cache = (key, RBFScorer(self.svms, embeds.device), sources)
+            self._rbf_scorer_cache = cache
+        return cache[1]
+
     def margins(self, embeds):
         """SVM decision margins ``[P, C]``; zero for queries without a classifier."""
         if self.ape_indices is not None:
             embeds = embeds[:, self.ape_indices.to(embeds.device)]
             if self.ape_normalize:
                 embeds = torch.nn.functional.normalize(embeds, dim=-1)
+        scorer = self._rbf_scorer(embeds)
+        if scorer is not None:
+            return scorer(embeds)
         out = embeds.new_zeros((len(embeds), len(self.queries)))
         for c, svm in enumerate(self.svms):
             if svm is None:
                 continue
-            x = (embeds - svm["mean"].to(embeds.device)) / svm["std"].to(embeds.device)
             if svm.get("backend") == "rff":
+                x = (embeds - svm["mean"].to(embeds.device)) / svm["std"].to(embeds.device)
                 features = torch.cos(x @ svm["frequencies"].to(embeds.device)
                                      + svm["phases"].to(embeds.device))
                 margin = features @ svm["coef"].to(embeds.device) + svm["bias"]
             else:
-                sv = svm["vectors"].to(embeds.device)
-                dist = (x * x).sum(1, keepdim=True) + (sv * sv).sum(1) - 2 * x @ sv.T
-                margin = torch.exp(-svm["gamma"] * dist.clamp_min(0)) @ svm["coef"].to(embeds.device) + svm["bias"]
+                margin = rbf_margin(svm, embeds)
             out[:, c] = margin
         return out
 
