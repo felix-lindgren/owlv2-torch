@@ -68,7 +68,7 @@ from dior_flame_tta import VIEW_SETS, fuse_rows, map_boxes, view_image  # noqa: 
 from OWLv2torch import OwlV2  # noqa: E402
 from OWLv2torch.torch_version.flame import select_detections  # noqa: E402
 from OWLv2torch.torch_version.flame_sampling import sample_proposals  # noqa: E402
-from OWLv2torch.torch_version.flame_svm import RBFScorer, fit_rbf  # noqa: E402
+from OWLv2torch.torch_version.flame_svm import RBFScorer, fit_rbf, sum_rbf_margin  # noqa: E402
 from OWLv2torch.utils.tokenizer import tokenize  # noqa: E402
 
 PRESETS = {
@@ -108,11 +108,18 @@ class DinoRegions:
 
     ``name`` is a DINOv2 hub entry (``dinov2_vitl14``) or ``timm:<model>`` (e.g.
     ``timm:vit_large_patch16_dinov3.sat493m``), which uses that checkpoint's own mean/std.
+
+    ``timm:convnext_*`` (e.g. ``timm:convnext_tiny.dinov3_lvd1689m``) pools the stage maps at
+    ``convnext_stages`` strides (16 and/or 32), each layer-normalized over channels (the
+    stride-32 stage with the checkpoint's head norm, DINOv3 ConvNeXt's dense output; other
+    stages parameter-free), ROI-aligned 2x2 separately and concatenated channel-wise.
     """
 
-    def __init__(self, name, long_side, device, backend="torch", trt_dir="trt_engines", *, roi_backend="torchvision"):
+    def __init__(self, name, long_side, device, backend="torch", trt_dir="trt_engines", *, roi_backend="torchvision",
+                 convnext_stages=(16, 32)):
         self.long_side, self.device = long_side, torch.device(device)
         self.mean, self.std = MEAN, STD
+        self.strides = None
         self._resize_rgb = None
         self._normalization = None
         if self.device.type == "cuda":
@@ -136,6 +143,11 @@ class DinoRegions:
 
             if not is_dinov2_hub_vit(name):
                 raise ValueError(f"TensorRT requires a stock DINOv2 hub ViT, got {name}")
+        if name.startswith("timm:convnext"):
+            if roi_backend != "torchvision":
+                raise ValueError("ConvNeXt regions use torchvision ROIAlign")
+            self._init_convnext(name[5:], convnext_stages)
+            return
         if name.startswith("timm:"):
             import timm
 
@@ -164,6 +176,48 @@ class DinoRegions:
             self.patch_tokens = lambda x: self.model.forward_features(x)["x_norm_patchtokens"]
         self.model.to(device)
 
+    def _init_convnext(self, model_name, stages):
+        import copy
+
+        import timm
+
+        model = timm.create_model(model_name, pretrained=True, num_classes=0)
+        config = timm.data.resolve_data_config({}, model=model)
+        self.mean = torch.tensor(config["mean"]).view(3, 1, 1)
+        self.std = torch.tensor(config["std"]).view(3, 1, 1)
+        reductions = [f["reduction"] for f in model.feature_info]
+        if set(stages) - set(reductions):
+            raise ValueError(f"{model_name} has strides {reductions}, asked for {list(stages)}")
+        self.strides = sorted(stages)
+        indices = [max(i for i, r in enumerate(reductions) if r == s) for s in self.strides]
+        channels = [model.feature_info[i]["num_chs"] for i in indices]
+        head_norm = getattr(getattr(model, "head", None), "norm", None)
+        self.stage_norms = []
+        for i, c in zip(indices, channels):
+            if (i == len(reductions) - 1 and isinstance(head_norm, torch.nn.LayerNorm)
+                    and head_norm.normalized_shape == (c,)):
+                norm = copy.deepcopy(head_norm).to(self.device)
+                self.stage_norms.append((norm.weight.detach().float(), norm.bias.detach().float()))
+            else:
+                self.stage_norms.append((None, None))
+        model.prune_intermediate_layers(indices=indices, prune_norm=True, prune_head=True)
+        self.model = model.eval().to(self.device)
+        self.patch = max(self.strides)  # input alignment only
+        self.dim = sum(channels)
+        self.patch_tokens = lambda x: self.model.forward_intermediates(x, indices=indices, intermediates_only=True)
+
+    def _pool_maps(self, maps, input_hw, image_wh, boxes):
+        h, w = input_hw
+        W, H = image_wh
+        pixel_boxes = (boxes * boxes.new_tensor([w / W, h / H, w / W, h / H])).float()
+        rois = torch.cat((pixel_boxes.new_zeros(len(pixel_boxes), 1), pixel_boxes), dim=1)
+        pooled = []
+        for fmap, stride, (weight, bias) in zip(maps, self.strides, self.stage_norms):
+            x = fmap.float().permute(0, 2, 3, 1)
+            x = F.layer_norm(x, x.shape[-1:], weight, bias, eps=1e-6).permute(0, 3, 1, 2)
+            pooled.append(roi_align(x, rois, output_size=2, spatial_scale=1 / stride, sampling_ratio=-1, aligned=True))
+        return torch.cat(pooled, dim=1).flatten(1)
+
     def preprocess(self, image: Image.Image, *, fast: bool = True) -> torch.Tensor:
         """Patch-aligned bicubic resize and checkpoint normalization, with a Pillow reference path."""
         W, H = image.size
@@ -180,6 +234,8 @@ class DinoRegions:
         return ((x.permute(2, 0, 1) - self.mean) / self.std).unsqueeze(0).to(self.device)
 
     def pool(self, tokens, input_hw, image_wh, boxes):
+        if self.strides is not None:
+            return self._pool_maps(tokens, input_hw, image_wh, boxes)
         h, w = input_hw
         W, H = image_wh
         grid_h, grid_w = h // self.patch, w // self.patch
@@ -231,6 +287,40 @@ def fit_svm(blocks, y, device, args):
     return {"mean": mean.cpu(), "std": std.cpu(), **fitted}
 
 
+def fit_sum_svm(blocks, y, device, args):
+    """``blocks``: list of (x [N, d], weight, bandwidth scale). One SVM on the weighted *sum* of per-block RBF
+    kernels (each block standardized per channel, gamma = scale / (d * var)), instead of concat's product."""
+    x = torch.cat([b for b, _, _ in blocks], dim=1).to(device)
+    mean, std = x.mean(0), x.std(0) + 1e-6
+    z = (x - mean) / std
+    kernel_blocks, start = [], 0
+    for block, weight, scale in blocks:
+        d = block.shape[1]
+        variance = float(z[:, start:start + d].var(correction=0))
+        kernel_blocks.append((start, start + d, scale / (d * variance) if variance else 1.0, weight))
+        start += d
+    fitted = fit_rbf(z, y.to(device), gamma=1.0, c=args.svm_c, device=device, max_iter=args.svm_max_iter,
+                     tol=args.svm_tol, cache_size_mb=args.svm_cache_size_mb, working_set_size=512,
+                     kernel_blocks=kernel_blocks)
+    return {"mean": mean.cpu(), "std": std.cpu(), **fitted}
+
+
+class SumScorer:
+    """RBFScorer's interface for sum-kernel heads (direct, unfolded scoring)."""
+
+    def __init__(self, svms, device):
+        self.num_classes = len(svms)
+        self.classes = tuple(c for c, svm in enumerate(svms) if svm is not None)
+        self.heads = [(c, {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in svms[c].items()})
+                      for c in self.classes]
+
+    def __call__(self, embeds):
+        out = embeds.new_zeros((len(embeds), self.num_classes))
+        for c, head in self.heads:
+            out[:, c] = sum_rbf_margin(head, embeds)
+        return out
+
+
 def take(bank, idx):
     """Rows ``idx`` of a bank stored as consecutive tensors (support rows, then mined rows)."""
     out = torch.empty((len(idx), bank[0].shape[1]), dtype=bank[0].dtype)
@@ -242,11 +332,21 @@ def take(bank, idx):
     return out
 
 
+SUM_KERNELS = {}  # sum-kernel variant -> [(kind, kernel weight, bandwidth scale)]
+
+
 def parse_variants(args):
     svms = {"class": [("class", 1.0)], "d1": [("d1", 1.0)], "d2": [("d2", 1.0)]}
     for pool in (1, 2):
         for w in (args.concat_weights if pool == 2 else args.concat_weights_d1):
             svms[f"cat{pool}_w{w:g}"] = [("class", 1 - w), (f"d{pool}", w)]
+        # Sum kernels: own-bandwidth blocks (sum), and concat's per-block bandwidths with sum instead of product (sumc).
+        for b in (args.sum_betas if pool == 2 else args.sum_betas_d1):
+            SUM_KERNELS[f"sum{pool}_b{b:g}"] = [("class", 1 - b, 1.0), (f"d{pool}", b, 1.0)]
+        for w in (args.sumc_weights if pool == 2 else []):
+            SUM_KERNELS[f"sumc{pool}_w{w:g}"] = [("class", 1 - w, 1 - w), (f"d{pool}", w, w)]
+    for name, spec in SUM_KERNELS.items():
+        svms[name] = [(kind, weight) for kind, weight, _ in spec]
     scores = {name: [(name, 1.0)] for name in svms}
     for pool in (1, 2):
         for beta in args.late_betas:
@@ -258,8 +358,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--preset", choices=sorted(PRESETS), required=True)
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    parser.add_argument("--evals", nargs="+",
+                        help="Override the preset's eval sets: label=annotations.json=image_root (first is dev).")
     parser.add_argument("--support-images", type=int, default=5, help="Images per class (seeded sampling).")
     parser.add_argument("--owl-model", choices=["base", "large"], default="base")
+    parser.add_argument("--owl-backend", choices=["torch", "trt"], default="torch",
+                        help="trt: square TensorRT tower + heads (OwlV2TRT without pad drop; the padding-free "
+                             "engine returns no class embeddings). Only identical to torch on square inputs.")
+    parser.add_argument("--owl-trt-suffix", default="_sm120",
+                        help="Engine name suffix for --owl-backend trt (owlv2_{vis,heads}_<model><suffix>.engine "
+                             "in --dino-trt-dir); engines are GPU-specific.")
     parser.add_argument("--blur", type=float, help="Preset default for base; 0 for large (blur does not help large).")
     parser.add_argument("--dino-model", default="dinov2_vitb14")
     parser.add_argument("--dino-long-side", type=int)
@@ -267,9 +375,16 @@ def main():
     parser.add_argument("--dino-trt-dir", type=Path, default=Path("trt_engines"), help="DINOv2 engine cache.")
     parser.add_argument("--dino-roi-backend", choices=["torchvision", "triton"], default="torchvision",
                         help="Backend for adaptive 2x2 DINO ROIAlign.")
+    parser.add_argument("--convnext-stages", type=int, nargs="+", default=[16, 32],
+                        help="timm:convnext_* only: stage strides to pool and concatenate.")
     parser.add_argument("--concat-weights", type=float, nargs="*", default=[0.1, 0.25, 0.5])
     parser.add_argument("--concat-weights-d1", type=float, nargs="*", default=[0.25, 0.5])
     parser.add_argument("--late-betas", type=float, nargs="*", default=[0.25, 0.5, 1.0])
+    parser.add_argument("--sum-betas", type=float, nargs="*", default=[],
+                        help="sum2_b<β>: one SVM on (1-β)·k_class + β·k_d2, each RBF at its own default bandwidth.")
+    parser.add_argument("--sum-betas-d1", type=float, nargs="*", default=[], help="Same with d1 (sum1_b<β>).")
+    parser.add_argument("--sumc-weights", type=float, nargs="*", default=[],
+                        help="sumc2_w<w>: (1-w)·k_class + w·k_d2 at cat2_w<w>'s per-block bandwidths (sum vs product).")
     parser.add_argument("--alpha", type=float, default=8.0)
     parser.add_argument("--alphas", type=float, nargs="+", help="Score every variant at each alpha (default: --alpha).")
     parser.add_argument("--mine", nargs="*", default=[], help="SVM variants to refit with mined hard negatives.")
@@ -364,13 +479,23 @@ def main():
                 chosen.update(rng.sample(pool, min(args.support_images, len(pool))))
             support_sets[seed] = sorted(chosen)
 
-    model = OwlV2(args.owl_model).eval().to(device)
-    model.set_preprocessing(pad_drop=True, blur=args.blur)
+    if args.owl_backend == "trt":
+        from OWLv2torch.torch_version.owlv2_tensorrt import OwlV2TRT
+        stem = f"{args.owl_model}{args.owl_trt_suffix}"
+        model = OwlV2TRT(args.dino_trt_dir / f"owlv2_vis_{stem}.engine",
+                         heads_engine_path=args.dino_trt_dir / f"owlv2_heads_{stem}.engine",
+                         model_type=args.owl_model).eval().to(device)
+        model.set_preprocessing(pad_drop=False, blur=args.blur)
+        if model.trt is None or model.trt_heads is None:
+            parser.error("--owl-backend trt: TensorRT vision or heads engine did not load")
+    else:
+        model = OwlV2(args.owl_model).eval().to(device)
+        model.set_preprocessing(pad_drop=True, blur=args.blur)
     tokens = tokenize(queries, context_length=16, truncate=True).to(device)
     with torch.inference_mode():
         text = model.get_text_features(tokens, tokens == 0).float()
     dino = DinoRegions(args.dino_model, args.dino_long_side, device, args.dino_backend, args.dino_trt_dir,
-                       roi_backend=args.dino_roi_backend)
+                       roi_backend=args.dino_roi_backend, convnext_stages=args.convnext_stages)
     timings = defaultdict(float)
 
     @torch.inference_mode()
@@ -500,11 +625,16 @@ def main():
                 if y.min() == y.max():
                     svms.append(None)
                     continue
-                parts = [(features(kind, take(class_bank, idx).to(device), take(pooled_bank, idx).to(device)), w)
-                         for kind, w in blocks]
-                svms.append(fit_svm(parts, y, device, args))
+                base = name.split("+")[0]
+                rows = (take(class_bank, idx).to(device), take(pooled_bank, idx).to(device))
+                if base in SUM_KERNELS:
+                    svms.append(fit_sum_svm([(features(kind, *rows), w, g) for kind, w, g in SUM_KERNELS[base]],
+                                            y, device, args))
+                else:
+                    svms.append(fit_svm([(features(kind, *rows), w) for kind, w in blocks], y, device, args))
             seconds = time.perf_counter() - start
-            fitted[(seed, name)] = RBFScorer(svms, device)
+            scorer = SumScorer if name.split("+")[0] in SUM_KERNELS else RBFScorer
+            fitted[(seed, name)] = scorer(svms, device)
             n_sv = sum(len(s["vectors"]) for s in svms if s)
             unconverged = sum(1 for s in svms if s and s["fit"] and not s["fit"].get("converged", True))
             fit_log.append({"seed": seed, "svm": name, "fit_seconds": seconds, "support_vectors": n_sv,
@@ -620,12 +750,14 @@ def main():
             print(f"  {name:34s} mAP {row['mean_map']:.4f} ({row['mean_map'] - control['mean_map']:+.4f})  "
                   f"seeds {seeds}", flush=True)
 
-    payload = {"protocol": {"preset": args.preset, "owl": f"owlv2-{args.owl_model} torch, pad_drop, fp16 accumulation",
+    payload = {"protocol": {"preset": args.preset, "owl": (f"owlv2-{args.owl_model} torch, pad_drop, fp16 accumulation" if args.owl_backend == "torch"
+                                    else f"owlv2-{args.owl_model} TensorRT square tower + heads ({args.owl_trt_suffix}), no pad drop"),
                             "blur": args.blur, "dino_model": args.dino_model, "dino_long_side": args.dino_long_side,
                             "dino_backend": args.dino_backend,
                             "dino_preprocessing": "cuda bicubic" if dino._resize_rgb is not None else "pillow bicubic",
                             "dino_roi_backend": args.dino_roi_backend,
-                            "pooling": "roi_align 2x2, sampling_ratio=-1, aligned, x_norm_patchtokens",
+                            "pooling": (f"roi_align 2x2 per ConvNeXt stage {dino.strides}, layer-normed, concatenated"
+                                        if dino.strides else "roi_align 2x2, sampling_ratio=-1, aligned, x_norm_patchtokens"),
                             "alpha": args.alpha, "alphas": args.alphas, "mine": args.mine,
                             "mine_per_image": args.mine_per_image,
                             "mine_rule": "negatives (IoU < 0.3) with margin > -1, highest first",
@@ -635,7 +767,7 @@ def main():
                             "annotations": args.annotations, "query_template": args.query_template,
                             "support_manifest": args.support_manifest, "support_image_ids": support_sets,
                             "evals": {k: v["annotations"] for k, v in evals.items()}, "limit": args.limit,
-                            "svm_variants": svm_variants, "score_variants": score_variants,
+                            "svm_variants": svm_variants, "sum_kernels": SUM_KERNELS, "score_variants": score_variants,
                             "gpu": torch.cuda.get_device_name(device)},
                "timing": {**timings, "eval_seconds": eval_timing}, "fits": fit_log, "results": results}
     args.output.parent.mkdir(parents=True, exist_ok=True)

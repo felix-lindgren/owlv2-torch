@@ -24,6 +24,20 @@ def rbf_margin(svm, embeds):
     return torch.exp(-svm["gamma"] * distance.clamp_min(0)) @ svm["coef"].to(device) + svm["bias"]
 
 
+def sum_rbf_margin(svm, embeds):
+    """Score a head fitted with ``kernel_blocks`` (weighted sum of per-slice RBFs)."""
+    device = embeds.device
+    x = (embeds - svm["mean"].to(device)) / svm["std"].to(device)
+    sv = svm["vectors"].to(device)
+    kernel = None
+    for a, b, gamma, weight in svm["kernel_blocks"]:
+        xa, sa = x[:, a:b], sv[:, a:b]
+        distance = xa.square().sum(1, keepdim=True) + sa.square().sum(1) - 2 * xa @ sa.T
+        part = torch.exp(-gamma * distance.clamp_min(0)) * weight
+        kernel = part if kernel is None else kernel + part
+    return kernel @ svm["coef"].to(device) + svm["bias"]
+
+
 class RBFScorer:
     """Prepare a fitted RBF bank for repeated scoring on one device."""
 
@@ -90,16 +104,34 @@ def _kernel_precision(device):
 
 
 class _KernelRows:
-    """Reuse exact RBF rows across working sets within a fixed memory budget."""
+    """Reuse exact RBF rows across working sets within a fixed memory budget.
 
-    def __init__(self, x, gamma, size):
+    With ``blocks`` (``(start, end, gamma, weight)`` column slices) the kernel is the
+    weighted sum of one RBF per slice instead of a single RBF over every column.
+    """
+
+    def __init__(self, x, gamma, size, blocks=None):
         self.x, self.gamma = x, gamma
+        self.blocks = blocks
         self.norms = x.square().sum(1)
+        if blocks is not None:
+            self.block_norms = [x[:, a:b].square().sum(1) for a, b, _, _ in blocks]
+            self.diagonal = float(sum(w for _, _, _, w in blocks))
         self.rows = x.new_zeros((size, len(x)))
         self.slots: dict[int, int] = {}
         self.evaluations = 0
 
     def compute(self, indices):
+        if self.blocks is not None:
+            out = None
+            for (a, b, gamma, weight), norms in zip(self.blocks, self.block_norms):
+                distance = norms[indices, None] + norms[None, :]
+                distance.addmm_(self.x[indices, a:b], self.x[:, a:b].T, beta=1, alpha=-2)
+                distance.clamp_min_(0).mul_(-gamma).exp_()
+                out = distance.mul_(weight) if out is None else out.add_(distance, alpha=weight)
+            out[torch.arange(len(indices), device=self.x.device), indices] = self.diagonal
+            self.evaluations += len(indices) * len(self.x)
+            return out
         distance = self.norms[indices, None] + self.norms[None, :]
         distance.addmm_(self.x[indices], self.x.T, beta=1, alpha=-2)
         distance.clamp_min_(0).mul_(-self.gamma).exp_()
@@ -178,6 +210,7 @@ def fit_rbf(
     x: torch.Tensor, y: torch.Tensor, *, gamma: float, c: float = 1.0,
     device: torch.device | str = "cpu", max_iter: int = 300, tol: float = 1e-3,
     cache_size_mb: float = 256, working_set_size: int = 512,
+    kernel_blocks: list[tuple[int, int, float, float]] | None = None,
 ) -> dict:
     """Fit an exact RBF C-SVC and return the CPU-resident FLAME head.
 
@@ -187,6 +220,10 @@ def fit_rbf(
     optimizer state, local Gram matrix and construction scratch are additional.
     Reaching the budget without convergence emits a warning and is recorded in
     ``fit``; it never silently switches to an approximate objective.
+
+    ``kernel_blocks`` (``(start, end, gamma, weight)`` column slices) fits a sum of
+    weighted per-slice RBF kernels instead; ``gamma`` is then unused and the head
+    records the blocks (score it with :func:`sum_rbf_margin`, not :class:`RBFScorer`).
     """
     device = torch.device(device)
     if x.ndim != 2 or len(x) < 2 or x.shape[1] == 0 or y.ndim != 1 or len(x) != len(y):
@@ -222,7 +259,7 @@ def fit_rbf(
             raise ValueError("Class-balanced penalties overflow; reduce c")
         alpha = torch.zeros_like(signs)
         h = signs.clone()  # -y * dual gradient = y - K(alpha*y)
-        cache = _KernelRows(x, gamma, size)
+        cache = _KernelRows(x, gamma, size, kernel_blocks)
         previous, iterations = None, 0
         pair_updates = alpha.new_zeros(())
         refreshed = False
@@ -279,5 +316,6 @@ def fit_rbf(
         if not converged:
             warnings.warn(f"RBF SVM did not converge after {iterations} working-set iterations "
                           f"(KKT gap {violation:.6g} > {tol:g}); increase svm_max_iter", RuntimeWarning)
-        return {"backend": "torch", "gamma": gamma, "vectors": x[support].cpu(),
+        head = {"kernel_blocks": list(kernel_blocks)} if kernel_blocks is not None else {}
+        return {"backend": "torch", "gamma": gamma, **head, "vectors": x[support].cpu(),
                 "coef": beta[support].float().cpu(), "bias": bias, "fit": diagnostics}

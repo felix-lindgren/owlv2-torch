@@ -131,7 +131,7 @@ flag works with either DINO encoder backend and is recorded in the run JSON.
 
 - DINOv2 with registers. Its weights are not cached locally.
 - Full DIOR test (everything below is on test mini500).
-- mAP through OWL in TensorRT. The DINO fast path is verified lossless (see "End-to-end latency").
+- ~~mAP through OWL in TensorRT~~: done 2026-11-24, lossless within noise (see "OWL in TensorRT" below).
 - Fashionpedia mAP with DINO (only its latency is measured).
 
 ## DINOv2-L (`dinov2_vitl14`), same protocol and resolutions
@@ -394,3 +394,66 @@ Every COCO run above was at α 8, where FLAME is below zero-shot. Rerun of DINOv
 - DINO's own increment at the best α is +0.007 test (+0.011 dev), about what it was at α 8. What
   changed is FLAME, not DINO: at α 8 the SVM margin overrides good zero-shot logits.
 - DINO-only SVMs (`d1`, `d2`) stay below zero-shot at every α.
+
+## OWL in TensorRT (2026-11-24)
+
+`fastpath_v2l_560` rerun with OWL-large through `OwlV2TRT` (square vision engine + heads engine, built on the
+5070 Ti as `trt_engines/owlv2_{vis,heads}_large_sm120.engine`): `benchmark_flame_dino.py --owl-backend trt`.
+The padding-free engine returns no class embeddings, so this path has no pad drop; DIOR images are 800×800, so
+the tokens match the torch run. Log: `logs/flame_dino/fastpath_v2l_560_owltrt.{log,json}`.
+
+| test mini500, 3 seeds | torch OWL | TRT OWL |
+|---|---:|---:|
+| control, rot TTA | 0.4030 | 0.4035 |
+| `cat2_w0.25+rotsup`, identity | 0.3881 | 0.3888 |
+| `cat2_w0.25+rotsup`, rot TTA | 0.4180 | 0.4174 |
+
+Per-seed changes are within ±0.002 (dev rot rows −0.002 on every seed). Lossless within the TRT noise floor,
+despite the 0.79 minimum class-embedding cosine. OWL time in the loop 313 → 228 s for 4,400 views.
+
+## Sum of kernels in one SVM (2026-11-24)
+
+Concat is one RBF over `[class | w·DINO]`, i.e. the product of a class kernel and a DINO kernel. Tested the
+other single-SVM combination: `(1−β)·k_class + β·k_DINO`, each block standardized per channel
+(`fit_rbf(kernel_blocks=...)`, `benchmark_flame_dino.py --sum-betas/--sum-betas-d1/--sumc-weights`).
+`sum*_b` gives each kernel its own default bandwidth; `sumc2_w` keeps `cat2_w`'s per-block bandwidths, so it
+differs from concat only in sum vs product. OWL-base, identity, DINOv2-L 560 TRT, 3 seeds, α 8 (α 4 is worse
+for every arm, −0.01 to −0.02). Log: `logs/flame_dino/sum_kernel/base_v2l_560.{log,json}`.
+
+| test mini500 (change vs control 0.3213) | dev | test | per seed |
+|---|---:|---:|---|
+| `cat1_w0.25` (concat, dev best) | 0.3454 | +0.0251 | +0.014/+0.032/+0.029 |
+| `cat2_w0.25` (concat) | 0.3426 | **+0.0268** | +0.018/+0.032/+0.030 |
+| `sum2_b0.25` (sum, own bandwidths; best sum on dev) | 0.3431 | **+0.0268** | +0.014/+0.033/+0.034 |
+| `sum2_b0.1` | 0.3429 | +0.0258 | +0.018/+0.029/+0.030 |
+| `sum1_b0.25` | 0.3411 | +0.0229 | |
+| `sum2_b0.5` / `sum1_b0.5` | | +0.017 / +0.015 | |
+| `sumc2_w0.25` (sum at concat's bandwidths) | 0.3399 | +0.0191 | +0.008/+0.025/+0.025 |
+| `sumc2_w0.1` / `sumc2_w0.5` | | +0.013 / +0.010 | |
+
+- Sum with tuned weight ties concat exactly on test (0.3481 vs 0.3482, per seed −0.004/+0.001/+0.004) and is
+  −0.002 on dev. At matched bandwidths the product beats the sum by ~0.008, so concat is not leaving a sum-kernel
+  gain on the table.
+- With late fusion (−0.003 to −0.010 vs concat) that makes three fusion forms within ~0.01, the best two tied.
+  The kernel combination is not where the DINO headroom is; not rerun on the large + rot stack.
+
+## Full DIOR test, frozen stack (2026-11-24)
+
+The full test split (3,463 images), OWL-large in TensorRT, rotated support, rot TTA, DINOv2-L 560 (TRT + Triton
+ROIAlign) `cat2_w0.25`, α 8, 3 seeds, own paired control. Script `logs/flame_dino/run_full_test_stack.sh`, log/JSON
+`logs/flame_dino/full_test_stack_v2l_560.{log,json}` (new `--evals` override). ~52 min on the 5070 Ti.
+
+| full test | mAP | AP50 | AP75 | S / M / L | seeds |
+|---|---:|---:|---:|---|---|
+| zero-shot, rot TTA | 0.1179 | | | | |
+| FLAME control, identity | 0.3449 | 0.558 | 0.355 | 0.086 / 0.272 / 0.466 | 0.3454 0.3381 0.3513 |
+| FLAME control, rot TTA | 0.3801 | 0.593 | 0.399 | 0.097 / 0.307 / 0.509 | 0.3781 0.3748 0.3875 |
+| + DINO, identity | 0.3615 (+0.0166) | 0.585 | 0.372 | 0.087 / 0.292 / 0.483 | 0.3594 0.3597 0.3655 |
+| **+ DINO, rot TTA** | **0.3950 (+0.0149)** | 0.615 | 0.416 | 0.102 / 0.330 / 0.523 | 0.3920 0.3938 0.3992 |
+
+- The DINO gain on the full split (+0.0149; per seed +0.014/+0.019/+0.012) is identical to mini500 (+0.0149). It
+  scales. Absolute levels are ~0.023 lower than mini500 (control 0.380 vs 0.403); mini500 is the easier subset.
+- 0.395 is the new frozen full-test best. It beats the old 0.384 (large, rot support, d4 = 8 views, `dior_flame_tta.py`)
+  with half the views. The 4-view control (0.380) sits just under that 8-view number, as expected.
+- Per class (rot TTA): toll station +0.088, dam/overpass/ground track field +0.03; wind mill −0.016, airport −0.008.
+  Small objects +0.005.

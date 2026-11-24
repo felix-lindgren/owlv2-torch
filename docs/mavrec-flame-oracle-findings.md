@@ -195,3 +195,47 @@ Oracle, seed 0, identity (base = C α4 0.504; zero-shot in brackets):
   compare box tightness by mAP/AP50. COCO's boxes are the tightest (0.72), MAVREC's the loosest.
 - COCO's gap is class confusion (+0.04, as on MAVREC) plus background (+0.08 over class), with high
   recall (6% missed at IoU 0.5). DINO concat on COCO was only ever measured at α 8.
+
+## ROI box heads: expanded ROIAlign, jittered support, cascade (2026-11-24)
+
+`tools/flame_roi_boxes.py` on the levers cache (base TRT, C α4, hflip TTA, 3 seeds, dev 1602 tiles;
+log and JSON in `logs/mavrec_flame/roi_boxes/`). It replaces FLAME's single-token linear box head
+with a ridge head on a 3×3 ROIAlign over the 1.5×-expanded box (cells L2-normalized, plus log box
+size). Dense sources: OWL tokens (60×60), DINOv2-L at 1120 (80×80), and DINOv3 ConvNeXt-tiny
+stride 8. Training rows are the 4 tightest support proposals per object (`real`), optionally plus 16
+jittered GT boxes drawn from those proposals' error distribution (`jit`). The 2-stage cascade trains
+stage 2 on stage 1's out-of-fold outputs. Ridge strength is picked on support only, using two
+folds split by scene. The oracle row snaps every proposal with IoU ≥ 0.5 to its GT box in this
+pipeline.
+
+| dev, mean of 3 seeds | mAP | Δ vs agn_s1 | AP75 | S | L |
+|---|---:|---:|---:|---:|---:|
+| none / agn (0.5) / **agn_s1** | 0.1892 / 0.2035 / **0.2087** | −0.020 / −0.005 / 0 | 0.199 | 0.093 | 0.267 |
+| agn_s1 with 32 proposals per object | 0.2084 | −0.000 | 0.198 | 0.093 | 0.267 |
+| geom only (log size + intercept, no image) | 0.1937 | −0.015 | 0.175 | 0.100 | 0.235 |
+| owl / dino / cnx8 / owl+cnx8, `real`, s1 | 0.2039 / 0.1943 / 0.2054 / 0.2070 | −0.005 / −0.015 / −0.003 / −0.002 | 0.190–0.192 (dino 0.175) | ~0.097 | 0.239–0.264 |
+| same, `jit`, s1 | 0.2007 / 0.1897 / 0.2023 / 0.2039 | −0.008 / −0.019 / −0.007 / −0.005 | | | |
+| cascade s2 | below s1 for every source and data arm | | | | |
+| box oracle | 0.3768 | +0.168 | | | |
+
+- **No ROI head beats FLAME's token head.** The best, owl+cnx8 `real` s1, is −0.002 and below it on
+  every seed. Its share of the +0.168 oracle gap is 0%.
+- **The cascade and synthetic jitter both hurt**, for every source. Stage 2's out-of-fold score was
+  still rising at the largest ridge tried (1000; e.g. owl 0.3115 / 0.3169 / 0.3228 at 100 / 300 /
+  1000, vs 0.3402 without stage 2). The grid was capped, so the stage-2 heads were still active and
+  harmful. With a wider grid, stage 2 would shrink toward identity: no gain, not a loss. In seeds 0
+  and 2, scene fold 0 holds a single scene (3), so out-of-fold selection is weak. Gaussian jitter
+  around the GT box does not look like OWL proposals in feature space.
+- **Support out-of-fold ranks the arms the wrong way.** On support, DINO `jit` is best (out-of-fold
+  loc 0.35 vs agn_s1 0.34, every seed). On dev it is the worst image source (−0.019). Ridge
+  selection always picks 100–300 × mean diagonal: the features barely transfer across scenes.
+- **Box size explains most of the support-side gain.** On support, geom alone reaches loc 0.339 vs
+  agn_s1 0.343. On dev, geom is −0.015, so OWL's token carries real box information, which ROI pooling
+  does not add to.
+- **Training on loose proposals is the main trap.** With 32 random IoU ≥ 0.3 proposals per object
+  (first attempt, 20 dev tiles), every ROI head pulls boxes toward an average correction. Support
+  out-of-fold IoU for inputs ≥ 0.85 dropped 0.888 → 0.785, and AP75 collapsed. With 32 proposals
+  per object, the token head (`tok32`) ties: the token knows how far off its box is, and the pooled
+  features do not.
+- The ROI and geom heads raise AP small slightly (0.093 → 0.097–0.100) but lose AP large
+  (0.267 → 0.235–0.264).
