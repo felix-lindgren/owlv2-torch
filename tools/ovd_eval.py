@@ -778,7 +778,7 @@ def run_owlv2_inference(
 
     def _predict(m, pixels):
         if detector_engine is not None:
-            logits, objectness, boxes, _ = detector_engine(pixels, query_embeds)
+            logits, objectness, boxes, _ = detector_engine(pixels, query_embeds)[:4]
         else:
             logits, objectness, boxes = detect(m, pixels, text_inputs, attention_mask)
         return pool_query_logits(logits, indices_by_class), objectness, boxes

@@ -225,6 +225,34 @@ boxes, scores, labels = flame.detect("test.jpg")      # threshold=0.01 by defaul
 flame.save("flame.pt")                                # Flame.load("flame.pt", model)
 ```
 
+FLAME reads its features from the model's detection forward, so it runs on
+whatever path the model is set up for: `set_preprocessing(pad_drop=True)` or
+`long_side`, token pruning, and `OwlV2TRT` (square inputs on the tower and heads
+engines; cropped or pruned ones on the padding-free engine, which returns the
+class embeddings FLAME needs; engines exported before that are rebuilt on
+`set_preprocessing`/`prepare_trt_detector`). Spatial sampling options
+(`uncovered_positive`, `exclude_own_negatives`) still need the full square grid.
+
+Two levers from the DIOR experiments are built in: DINO region features in the
+SVM and dihedral test-time augmentation (rotated support plus rotation TTA for
+nadir imagery):
+
+```python
+from OWLv2torch.torch_version.flame_dino import DinoRegions
+
+dino = DinoRegions("dinov2_vitl14", 560, "cuda", backend="trt", roi_backend="triton")
+flame = Flame(model, queries, dino=dino)                 # dino_weight=0.25, dino_pool="2x2"
+flame.add_example("a.jpg", boxes, labels, views="rot")   # also adds the 90/180/270 rotations
+flame.fit()
+boxes, scores, labels = flame.detect("test.jpg", tta="rot")  # 4 views, WBF-fused
+```
+
+On the full DIOR test (OWLv2-large, 5 support images per class, 3 draws) this
+stack goes from 0.380 (rotated support + rotation TTA) to 0.395 with DINO. Views
+are any `flame_tta.VIEW_SETS` name (`identity`, `hflip`, `rot`, `d4`) or a list of
+view names; use `hflip` at most on upright photos. A saved FLAME file does not
+hold the DINO extractor: pass the same `dino=` to `Flame.load`.
+
 Boxed examples train a shared, regularized box-correction head by default when
 `fit()` runs. It uses `ridge=0.01`, `min_iou=0.3` and `strength=0.5`, retains at
 most four visual rows per matched object, and refreshes after more boxed

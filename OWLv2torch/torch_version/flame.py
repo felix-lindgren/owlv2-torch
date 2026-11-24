@@ -16,6 +16,22 @@ ranks whatever the few examples say nothing about.
 
     flame.fit()
     boxes, scores, labels = flame.detect(image)
+
+Features come from the model's detection forward
+(``forward_object_detection_from_embeddings``), so FLAME follows the model's
+preprocessing and engines: ``set_preprocessing(pad_drop=True)`` / ``long_side``,
+token pruning, and ``OwlV2TRT`` (square inputs on the tower + heads engines, cropped or
+pruned ones on the padding-free engine) all work. Detections cover the tokens that
+reach the heads.
+
+Two optional levers from the DIOR experiments (``docs/flame-dino-features-findings.md``):
+
+    from OWLv2torch.torch_version.flame_dino import DinoRegions
+    dino = DinoRegions("dinov2_vitl14", 560, "cuda", backend="trt", roi_backend="triton")
+    flame = Flame(model, queries, dino=dino)           # DINO region features in the SVM
+    flame.add_example(image, boxes, labels, views="rot")  # rotated support (nadir imagery)
+    flame.fit()
+    boxes, scores, labels = flame.detect(image, tta="rot")  # rotation TTA, WBF-fused
 """
 
 from __future__ import annotations
@@ -71,6 +87,9 @@ class Flame:
         visual_weight: float = 0.5,
         visual_normalize: bool = True,
         box_refinement: bool = True,
+        dino=None,
+        dino_weight: float = 0.25,
+        dino_pool: str = "2x2",
     ):
         """``alpha`` weighs the SVM margin against the zero-shot logit; ``svm_c`` is C.
 
@@ -109,6 +128,12 @@ class Flame:
         retains at most four visual rows per matched object, and ``fit`` trains
         the head alongside the classifiers. Set it to ``False`` for original
         boxes. Yes/no-only support cannot train a box head.
+
+        ``dino`` (a :class:`~OWLv2torch.torch_version.flame_dino.DinoRegions`)
+        appends DINO features ROI-pooled under every OWL box to the class
+        embeddings; ``dino_weight`` is their share of the standardized RBF distance
+        (0.25 was best on DIOR) and ``dino_pool`` ``"2x2"`` (the flattened grid) or
+        ``"mean"`` (its cell mean). It needs ``feature_source="class"`` and no APE.
         """
         if not math.isfinite(objectness_power) or objectness_power < 0:
             raise ValueError("objectness_power must be finite and non-negative")
@@ -128,6 +153,15 @@ class Flame:
             raise ValueError("APE channel selection requires feature_source='class'")
         if not isinstance(box_refinement, bool):
             raise ValueError("box_refinement must be a boolean")
+        if dino is not None:
+            if feature_source != "class" or ape_channels is not None:
+                raise ValueError("DINO features combine with feature_source='class' and no APE channel selection")
+            if not math.isfinite(dino_weight) or not 0 < dino_weight < 1:
+                raise ValueError("dino_weight must be between 0 and 1, exclusive")
+            if dino_pool not in ("2x2", "mean"):
+                raise ValueError("dino_pool must be '2x2' or 'mean'")
+        if getattr(model, "point_slot_head", None) is not None:
+            raise ValueError("FLAME needs one prediction per token; point-slot models are not supported")
         self.model = model.eval()
         self.queries = [queries] if isinstance(queries, str) else list(queries)
         self.alpha = alpha
@@ -149,6 +183,9 @@ class Flame:
         self.feature_source = feature_source
         self.visual_weight = visual_weight
         self.visual_normalize = visual_normalize
+        self.dino = dino
+        self.dino_weight = float(dino_weight)
+        self.dino_pool = dino_pool
         self.device = next(model.parameters()).device
         tokens = tokenize(self.queries, context_length=16, truncate=True).to(self.device)
         with torch.inference_mode():
@@ -192,8 +229,12 @@ class Flame:
     def proposal_features(self, images: list):
         """Yield ``(class_embeds, visual_feats, logits, objectness, boxes)`` per image.
 
-        Both feature branches come from the same encoder pass. Boxes are xyxy
-        pixels, and the three detection outputs always use the original heads.
+        One detection forward of the model gives all five, so its preprocessing,
+        pruning and TensorRT engines apply; rows are the tokens that reach the heads
+        (padding of an adaptively pruned batch dropped). ``visual_feats`` are the
+        heads' input features. With ``dino``, the class embeddings carry the DINO
+        block appended. Boxes are xyxy pixels; logits, objectness and boxes are the
+        original heads'.
         """
         model = self.model
         for start in range(0, len(images), self.batch_size):
@@ -201,14 +242,26 @@ class Flame:
             sizes = [(im.height, im.width) for im in batch]
             with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.device.type == "cuda"):
                 pixels = model.preprocess_image(batch, device=self.device)
-                feats, _ = model._image_grid_features(pixels)
-                text = self.text.unsqueeze(0).expand(len(batch), -1, -1)
-                logits, embeds = model.class_head(feats, text, None)
-                objectness = model.objectness_head(feats)[..., 0]
-                boxes = torch.sigmoid(model.box_head(feats) + model.box_bias)
+                logits, objectness, boxes, embeds, (feats, _) = model.forward_object_detection_from_embeddings(
+                    pixels, self.text)
+            if embeds is None or feats is None:
+                raise RuntimeError("The detector returned no class embeddings: its TensorRT engine predates "
+                                   "them. Rebuild it with model.build_trt_detector()")
+            index = model.detection_token_index
+            feats = feats.reshape(len(batch), -1, feats.shape[-1])
             boxes = model.postprocess_boxes(boxes.float(), sizes)
             for b in range(len(batch)):
-                yield embeds[b].float(), feats[b].float(), logits[b].float(), objectness[b].float(), boxes[b]
+                keep = slice(None) if index is None else index[b] >= 0
+                row_boxes = boxes[b][keep]
+                class_rows = embeds[b][keep].float()
+                if self.dino is not None:
+                    from .flame_dino import dino_block
+
+                    pooled = self.dino(batch[b], row_boxes)
+                    class_rows = torch.cat((class_rows, dino_block("d1" if self.dino_pool == "mean" else "d2",
+                                                                    pooled).to(class_rows.device)), dim=-1)
+                yield (class_rows, feats[b][keep].float(), logits[b][keep].float(), objectness[b][keep].float(),
+                       row_boxes)
 
     def select_features(self, class_embeds, visual_feats=None):
         """Choose SVM inputs from the two feature branches, including cached ones."""
@@ -224,9 +277,16 @@ class Flame:
         return torch.cat((class_embeds.float(), visual), dim=-1)
 
     @property
+    def dino_dim(self):
+        """Width of the appended DINO block (0 without DINO)."""
+        if self.dino is None:
+            return 0
+        return self.dino.dim * (1 if self.dino_pool == "mean" else 4)
+
+    @property
     def feature_dim(self):
         if self.feature_source == "class":
-            return self.text.shape[-1]
+            return self.text.shape[-1] + self.dino_dim
         return self.model.vision_dim + (self.text.shape[-1] if self.feature_source == "combined" else 0)
 
     @torch.inference_mode()
@@ -237,7 +297,8 @@ class Flame:
 
     def add_example(self, image, boxes, labels=None, *, hard_negatives: int = 50, random_negatives: int = 50,
                     max_positives_per_object: int | None = None,
-                    uncovered_positive=None, exclude_own_negatives=False, ignore_boxes=None, ignore_ioa=0.5):
+                    uncovered_positive=None, exclude_own_negatives=False, ignore_boxes=None, ignore_ioa=0.5,
+                    views="identity"):
         """Learn from one image whose ``boxes`` cover every instance of every query in it.
 
         ``labels`` gives each box's query index (default: all 0). An image with no
@@ -258,7 +319,27 @@ class Flame:
         proposal whose predicted box lies at least ``ignore_ioa`` inside one is
         no negative for any query.
         Box refinement retains its own matched visual rows by default.
+        ``views`` (a :data:`~OWLv2torch.torch_version.flame_tta.VIEW_SETS` name such
+        as ``"rot"``, or a sequence of view names) also adds the image's flipped or
+        rotated views with their boxes moved along; on nadir aerial imagery rotated
+        support was worth about +0.01 mAP.
         """
+        from .flame_tta import map_boxes, resolve_views, view_image
+
+        views = resolve_views(views)
+        if views != ("identity",):
+            image = _load(image)
+            source = torch.as_tensor(boxes, dtype=torch.float32).reshape(-1, 4)
+            ignore = None if ignore_boxes is None else torch.as_tensor(ignore_boxes, dtype=torch.float32).reshape(-1, 4)
+            for view in views:
+                self.add_example(
+                    view_image(view, image), map_boxes(view, source, image.width, image.height, inverse=False),
+                    labels, hard_negatives=hard_negatives, random_negatives=random_negatives,
+                    max_positives_per_object=max_positives_per_object, uncovered_positive=uncovered_positive,
+                    exclude_own_negatives=exclude_own_negatives, ignore_ioa=ignore_ioa,
+                    ignore_boxes=None if ignore is None else map_boxes(view, ignore, image.width, image.height,
+                                                                       inverse=False))
+            return
         centers = None
         if uncovered_positive is not None or exclude_own_negatives:
             image = _load(image)
@@ -417,12 +498,13 @@ class Flame:
                 if self.ape_normalize:
                     x = torch.nn.functional.normalize(x, dim=-1)
             mean, std = x.mean(0), x.std(0) + 1e-6
-            if self.feature_source == "combined":
+            if self.feature_source == "combined" or self.dino is not None:
                 # Apply branch weights after standardization, which would
                 # otherwise cancel any constant scaling of the input features.
+                weight = self.visual_weight if self.dino is None else self.dino_weight
                 split, total = self.text.shape[-1], x.shape[-1]
-                std[:split] *= math.sqrt(split / ((1 - self.visual_weight) * total))
-                std[split:] *= math.sqrt((total - split) / (self.visual_weight * total))
+                std[:split] *= math.sqrt(split / ((1 - weight) * total))
+                std[split:] *= math.sqrt((total - split) / (weight * total))
             z = (x - mean) / std
             if self.svm_backend != "sklearn":
                 variance = float(z.double().var(correction=0))
@@ -596,22 +678,51 @@ class Flame:
             return torch.sigmoid(objectness)[:, None]
         return torch.sigmoid(objectness).pow(self.objectness_power)[:, None]
 
-    def detect(self, images, threshold: float = 0.01, top_k: int = 100, nms: float | None = 0.5):
+    def detect(self, images, threshold: float = 0.01, top_k: int = 100, nms: float | None = 0.5,
+               tta="identity"):
         """Return ``(boxes xyxy, scores, labels)`` for one image, or a list of them for a list.
 
         Refined scores are low in absolute terms: F1 peaked at thresholds of
         0.005-0.02 on both DIOR and Fashionpedia (zero-shot: 0.02-0.05).
+
+        ``tta`` (a :data:`~OWLv2torch.torch_version.flame_tta.VIEW_SETS` name or a
+        sequence of views) runs every view, keeps each view's ``top_k`` after NMS,
+        maps the boxes back and fuses the views per class by WBF (``model_avg``,
+        IoU 0.55), then applies ``threshold`` and ``top_k`` to the fused boxes.
+        ``"rot"`` (4 views) on nadir aerial imagery; rotations are off-distribution
+        for upright photos (use ``"hflip"`` there, if anything).
         """
+        from .flame_tta import fuse_views, map_boxes, resolve_views, view_image
+
+        views = resolve_views(tta)
         single = not isinstance(images, (list, tuple))
+        images = [images] if single else list(images)
         results = []
-        for embeds, visual, logits, objectness, boxes in self.proposal_features([images] if single else list(images)):
-            scores = self.scores(self.select_features(embeds, visual), logits, objectness)
-            boxes = self.refine_boxes(visual, boxes)
-            results.append(tuple(t.cpu() for t in select_detections(boxes, scores, threshold, top_k, nms)))
+        if views == ("identity",):
+            for embeds, visual, logits, objectness, boxes in self.proposal_features(images):
+                scores = self.scores(self.select_features(embeds, visual), logits, objectness)
+                boxes = self.refine_boxes(visual, boxes)
+                results.append(tuple(t.cpu() for t in select_detections(boxes, scores, threshold, top_k, nms)))
+            return results[0] if single else results
+        for image in images:
+            image = _load(image)
+            per_view = []
+            outputs = self.proposal_features([view_image(view, image) for view in views])
+            for view, (embeds, visual, logits, objectness, boxes) in zip(views, outputs):
+                scores = self.scores(self.select_features(embeds, visual), logits, objectness)
+                boxes = self.refine_boxes(visual, boxes)
+                kept_boxes, kept_scores, kept_labels = select_detections(boxes, scores, 0.0, top_k, nms)
+                per_view.append((map_boxes(view, kept_boxes, image.width, image.height, inverse=True).cpu(),
+                                 kept_scores.cpu(), kept_labels.cpu()))
+            boxes, scores, labels = fuse_views(per_view, top_k)
+            keep = scores >= threshold
+            results.append((boxes[keep], scores[keep], labels[keep]))
         return results[0] if single else results
 
     def save(self, path):
-        """Save training banks, settings and the box head; :meth:`load` refits classifiers."""
+        """Save training banks, settings and the box head; :meth:`load` refits classifiers.
+
+        A DINO extractor is not saved: pass the same ``dino=`` to :meth:`load`."""
         torch.save({"queries": self.queries, "alpha": self.alpha, "objectness_power": self.objectness_power,
                     "svm_c": self.svm_c,
                     "svm_backend": self.svm_backend, "n_components": self.n_components,
@@ -629,6 +740,7 @@ class Flame:
                     "box_examples": self.box_examples, "box_examples_dirty": self._box_examples_dirty,
                     "feature_source": self.feature_source, "visual_weight": self.visual_weight,
                     "visual_normalize": self.visual_normalize,
+                    "dino_weight": self.dino_weight, "dino_pool": self.dino_pool, "dino_dim": self.dino_dim,
                     "sampling_config": self.sampling_config,
                     "examples": self.examples}, path)
 
@@ -639,7 +751,8 @@ class Flame:
                                               "svm_tol", "svm_cache_size_mb", "svm_working_set_size",
                                               "ape_channels", "ape_similarity_weight", "ape_source",
                                               "ape_normalize", "feature_source", "visual_weight",
-                                              "visual_normalize", "box_refinement", "objectness_power")
+                                              "visual_normalize", "box_refinement", "objectness_power",
+                                              "dino_weight", "dino_pool")
                    if key in state}
         # Files predating backend selection were fitted with sklearn.
         options.setdefault("svm_backend", "sklearn")
@@ -651,6 +764,9 @@ class Flame:
         if saved_source != "class" and options.get("visual_normalize", True) != state.get("visual_normalize", True):
             raise ValueError("Changing checkpoint visual_normalize requires re-extracting support features")
         flame = cls(model, state["queries"], alpha=state["alpha"], svm_c=state["svm_c"], **options)
+        if flame.dino_dim != state.get("dino_dim", 0):
+            raise ValueError(f"Saved with a {state.get('dino_dim', 0)}-wide DINO block; pass the same dino= to load "
+                             f"(got {flame.dino_dim})")
         flame.examples = state["examples"]
         flame.sampling_config = state.get("sampling_config")
         flame.box_examples = state.get("box_examples", [])

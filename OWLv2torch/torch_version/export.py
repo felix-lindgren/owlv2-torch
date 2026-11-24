@@ -144,7 +144,7 @@ def export_detection_heads(model: OwlV2, onnx_path: str, fp16: bool = True):
         )
 
 
-DETECTOR_OUTPUTS = ["pred_logits", "objectness_logits", "pred_boxes", "token_index"]
+DETECTOR_OUTPUTS = ["pred_logits", "objectness_logits", "pred_boxes", "token_index", "class_embeds", "image_feats"]
 
 
 class PaddingFreeDetector(nn.Module):
@@ -161,7 +161,8 @@ class PaddingFreeDetector(nn.Module):
     resolves it at runtime; the adaptive ``threshold`` would not, and is refused.
 
     Outputs cover the tokens that reach the heads. ``token_index`` (int32) is each
-    one's index in the full square grid, in no particular order.
+    one's index in the full square grid, in no particular order. ``class_embeds``
+    and ``image_feats`` (the heads' input) serve FLAME and other few-shot heads.
     """
 
     def __init__(self, model: OwlV2):
@@ -229,13 +230,14 @@ class PaddingFreeDetector(nn.Module):
         else:
             box_bias = box_bias[token_index]
         text = query_embeds.to(dtype).unsqueeze(0).expand(batch, -1, -1)
-        pred_logits, _ = self.class_head(image_feats, text, None)
+        pred_logits, class_embeds = self.class_head(image_feats, text, None)
         objectness_logits = self.objectness_head(image_feats)[..., 0]
         pred_boxes = torch.sigmoid(self.box_head(image_feats) + box_bias)
         # row * side + col, written without a modulo by the symbolic width (the ONNX
         # exporter cannot translate one).
         full_index = token_index + token_index // cols * (self.grid_side - cols)
-        return pred_logits.float(), objectness_logits.float(), pred_boxes.float(), full_index.to(torch.int32)
+        return (pred_logits.float(), objectness_logits.float(), pred_boxes.float(), full_index.to(torch.int32),
+                class_embeds.float(), image_feats.float())
 
 
 def export_padding_free_detector(model: OwlV2, onnx_path: str, fp16: bool = True, max_batch: int = 8):
@@ -265,7 +267,7 @@ def export_padding_free_detector(model: OwlV2, onnx_path: str, fp16: bool = True
 
 
 FRONT_OUTPUTS = ["tokens", "priority"]
-BACK_OUTPUTS = ["pred_logits", "objectness_logits", "pred_boxes"]
+BACK_OUTPUTS = ["pred_logits", "objectness_logits", "pred_boxes", "class_embeds", "image_feats"]
 
 
 class PrunedDetectorFront(nn.Module):
@@ -354,10 +356,11 @@ class PrunedDetectorBack(nn.Module):
             image_feats = self.point_slot_head(image_feats).reshape(batch, -1, dim)
         box_bias = self.box_bias[token_index.to(torch.int64)].reshape(batch, -1, 4)
         text = query_embeds.to(dtype).unsqueeze(0).expand(batch, -1, -1)
-        pred_logits, _ = self.class_head(image_feats, text, None)
+        pred_logits, class_embeds = self.class_head(image_feats, text, None)
         objectness_logits = self.objectness_head(image_feats)[..., 0]
         pred_boxes = torch.sigmoid(self.box_head(image_feats) + box_bias)
-        return pred_logits.float(), objectness_logits.float(), pred_boxes.float()
+        return (pred_logits.float(), objectness_logits.float(), pred_boxes.float(), class_embeds.float(),
+                image_feats.float())
 
 
 def _save_single_file(onnx_path: Path):

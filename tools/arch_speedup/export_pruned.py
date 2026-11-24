@@ -48,7 +48,7 @@ def check(model, engine, query_embeds):
         else:
             local = torch.arange(objectness.shape[1], device=pixels.device)[None]
             index = local // cols * model.sqrt_num_patches + local % cols
-        t_logits, t_objectness, t_boxes, t_index = engine(pixels, query_embeds)
+        t_logits, t_objectness, t_boxes, t_index = engine(pixels, query_embeds)[:4]
         torch.cuda.synchronize()
         ref = dict(zip(index[0].tolist(), range(index.shape[1])))
         shared = [(ref[i], j) for j, i in enumerate(t_index[0].tolist()) if i in ref]

@@ -457,3 +457,22 @@ ROIAlign) `cat2_w0.25`, α 8, 3 seeds, own paired control. Script `logs/flame_di
   with half the views. The 4-view control (0.380) sits just under that 8-view number, as expected.
 - Per class (rot TTA): toll station +0.088, dam/overpass/ground track field +0.03; wind mill −0.016, airport −0.008.
   Small objects +0.005.
+
+## In the `Flame` API (2026-11-24)
+
+DINO region features and dihedral TTA moved from the benchmark scripts into the library:
+`Flame(model, queries, dino=DinoRegions(...), dino_weight=0.25, dino_pool="2x2")`,
+`add_example(..., views="rot")` and `detect(..., tta="rot")` (`OWLv2torch/torch_version/flame_dino.py`,
+`flame_tta.py`). `Flame` now reads features from `forward_object_detection_from_embeddings`, so pad drop,
+`long_side`, token pruning and `OwlV2TRT` all serve it; the padding-free and pruned TRT engines gained
+`class_embeds` and `image_feats` outputs (older engines are rebuilt on load when building is allowed).
+
+Parity (`tools/flame_api_parity.py`, DIOR test mini500, OWL-large, seed 0, rot support + rot TTA, no box head;
+logs `logs/flame_api/`):
+
+| | benchmark | `Flame` API, torch OWL | `Flame` API, TRT OWL (benchmark TRT) |
+|---|---:|---:|---:|
+| control | 0.3999 | 0.4000 | 0.4004 (0.4005) |
+| + DINOv2-L 560 | 0.4131 | 0.4134 | 0.4134 (0.4133) |
+
+~0.4–0.5 s per image for 4 views with DINO (eval loop, 5070 Ti).

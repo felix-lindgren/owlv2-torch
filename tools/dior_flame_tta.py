@@ -33,7 +33,6 @@ from pathlib import Path
 import numpy as np
 import torch
 from datasets import load_dataset
-from PIL import Image
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -47,44 +46,9 @@ from OWLv2torch.torch_version.flame import Flame, select_detections
 from ovd_eval import class_name_to_query, coco_eval_with_custom_sizes
 from test_dior_flame import DATASETS, coco_gt, gt_boxes, per_class_ap, report_per_class
 
-# Each (x, y) of a w x h image goes to (a x + b y + c, d x + e y + f) in the view
-# (as openvocab_evals.tta).
-TRANSPOSES = {
-    "hflip": (Image.Transpose.FLIP_LEFT_RIGHT, lambda w, h: [[-1, 0, w], [0, 1, 0]]),
-    "vflip": (Image.Transpose.FLIP_TOP_BOTTOM, lambda w, h: [[1, 0, 0], [0, -1, h]]),
-    "rot90": (Image.Transpose.ROTATE_90, lambda w, h: [[0, 1, 0], [-1, 0, w]]),
-    "rot180": (Image.Transpose.ROTATE_180, lambda w, h: [[-1, 0, w], [0, -1, h]]),
-    "rot270": (Image.Transpose.ROTATE_270, lambda w, h: [[0, -1, h], [1, 0, 0]]),
-    "transpose": (Image.Transpose.TRANSPOSE, lambda w, h: [[0, 1, 0], [1, 0, 0]]),
-    "transverse": (Image.Transpose.TRANSVERSE, lambda w, h: [[0, -1, h], [-1, 0, w]]),
-}
-VIEW_SETS = {
-    "identity": ("identity",),
-    "hflip": ("identity", "hflip"),  # upright photos, where rotations are off-distribution
-    "rot": ("identity", "rot90", "rot180", "rot270"),
-    "d4": ("identity", "rot90", "rot180", "rot270", "hflip", "vflip", "transpose", "transverse"),
-}
-WBF_IOU = 0.55
-TOP_K = 100
-
-
-def view_image(view: str, image: Image.Image) -> Image.Image:
-    return image if view == "identity" else image.transpose(TRANSPOSES[view][0])
-
-
-def map_boxes(view: str, boxes: torch.Tensor, width: int, height: int, inverse: bool) -> torch.Tensor:
-    """xyxy boxes of the ``width x height`` source into ``view`` (or back, with ``inverse``)."""
-    if view == "identity" or len(boxes) == 0:
-        return boxes
-    matrix = torch.eye(3, dtype=torch.float64)
-    matrix[:2] = torch.tensor(TRANSPOSES[view][1](width, height), dtype=torch.float64)
-    if inverse:
-        matrix = torch.linalg.inv(matrix)
-    matrix = matrix.to(device=boxes.device, dtype=boxes.dtype)
-    linear, offset = matrix[:2, :2], matrix[:2, 2]
-    a = boxes[:, :2] @ linear.T + offset
-    b = boxes[:, 2:] @ linear.T + offset
-    return torch.cat([torch.minimum(a, b), torch.maximum(a, b)], dim=1)
+from OWLv2torch.torch_version.flame_tta import (  # noqa: E402,F401  (re-exported for other tools)
+    TOP_K, TRANSPOSES, VIEW_SETS, WBF_IOU, fuse_rows, map_boxes, view_image, wbf_group,
+)
 
 
 def svm_margins(flame: Flame, embeds: torch.Tensor) -> torch.Tensor:
@@ -163,61 +127,6 @@ def support_draw(train, class_ids: list[int], to_query: dict[int, int], box_form
 
 # ---- WBF model_avg over numpy rows [image_id, label, x1, y1, x2, y2, score, view] ----
 
-def wbf_group(boxes: np.ndarray, scores: np.ndarray, views: np.ndarray, n_views: int):
-    """``openvocab_evals.fusion.weighted_boxes_fusion`` with ``conf_type='model_avg'``, equal weights."""
-    n = len(scores)
-    fused = np.zeros((n, 4))
-    weighted_sum = np.zeros((n, 4))
-    weight = np.zeros(n)
-    view_best = np.zeros((n, n_views))
-    k = 0
-    for i in np.argsort(-scores, kind="stable"):
-        box, v = boxes[i], float(scores[i])
-        j = k
-        if k:
-            cand = fused[:k]
-            iw = np.minimum(cand[:, 2], box[2]) - np.maximum(cand[:, 0], box[0])
-            ih = np.minimum(cand[:, 3], box[3]) - np.maximum(cand[:, 1], box[1])
-            inter = np.clip(iw, 0.0, None) * np.clip(ih, 0.0, None)
-            union = (cand[:, 2] - cand[:, 0]) * (cand[:, 3] - cand[:, 1]) + (box[2] - box[0]) * (box[3] - box[1]) - inter
-            iou = inter / np.maximum(union, 1e-12)
-            m = int(iou.argmax())
-            if iou[m] > WBF_IOU:
-                j = m
-        if j == k:
-            k += 1
-        weighted_sum[j] += v * box
-        weight[j] += v
-        view_best[j, views[i]] = max(view_best[j, views[i]], v)
-        fused[j] = weighted_sum[j] / weight[j] if weight[j] > 0 else box
-    return fused[:k], view_best[:k].sum(1) / n_views
-
-
-def fuse_rows(rows: np.ndarray, n_views: int) -> np.ndarray:
-    """WBF the views' rows per (image, class), then keep each image's ``TOP_K`` best."""
-    if n_views == 1:
-        return rows
-    out = []
-    order = np.lexsort((rows[:, 1], rows[:, 0]))
-    rows = rows[order]
-    keys = rows[:, 0] * 1000 + rows[:, 1]
-    bounds = np.flatnonzero(np.diff(keys)) + 1
-    for group in np.split(rows, bounds):
-        boxes, scores = wbf_group(group[:, 2:6], group[:, 6], group[:, 7].astype(np.int64), n_views)
-        block = np.empty((len(scores), 8))
-        block[:, 0], block[:, 1], block[:, 2:6], block[:, 6], block[:, 7] = group[0, 0], group[0, 1], boxes, scores, 0
-        out.append(block)
-    fused = np.concatenate(out)
-    keep = []
-    order = np.lexsort((-fused[:, 6], fused[:, 0]))
-    fused = fused[order]
-    starts = np.flatnonzero(np.r_[True, np.diff(fused[:, 0]) != 0])
-    ends = np.r_[starts[1:], len(fused)]
-    for s, e in zip(starts, ends):
-        keep.append(np.arange(s, min(e, s + TOP_K)))
-    return fused[np.concatenate(keep)]
-
-
 _DUMP: dict = {}
 
 
@@ -290,7 +199,7 @@ def main() -> None:
     queries = [class_name_to_query(n, template) for n in names]
 
     model = build_model(args)
-    if args.blur:  # Flame.proposal_features needs the full square grid, so no pad_drop here.
+    if args.blur:  # pad_drop is left off to keep historical numbers comparable.
         model.set_preprocessing(blur=args.blur)
     print(f"OWLv2 {args.model_size}, tower: {'TensorRT' if args.tensorrt else 'torch'}, "
           f"GPU {torch.cuda.get_device_name(torch.device(args.device))}")

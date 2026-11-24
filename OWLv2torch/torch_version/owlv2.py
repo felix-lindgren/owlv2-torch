@@ -1267,6 +1267,11 @@ class OwlV2(nn.Module):
         full square grid in order (padding cropped off, or a pruned tower),
         ``self.detection_token_index`` holds each one's index in the full square
         grid, ``[batch_size, num_tokens]``; otherwise it is None.
+
+        Returns ``(pred_logits, objectness_logits, pred_boxes, class_embeds,
+        (feature_map, text_features))``. ``feature_map`` holds the heads' input
+        features: ``[B, rows, cols, D]`` on a (possibly cropped) grid, ``[B, tokens,
+        D]`` for a pruned tower.
         """
         batch_size = pixel_values.shape[0]
         if query_embeds.ndim == 2:
@@ -1332,6 +1337,7 @@ class OwlV2(nn.Module):
             feature_map = self.vision_model.post_layernorm(vision_full)
             image_feats = self.layer_norm(feature_map[:, 1:, :] * feature_map[:, :1, :])
             image_feats = self.point_slot_features(image_feats, kept=True)
+            feature_map = image_feats  # [B, tokens, D]: the kept tokens have no grid
             box_bias = self.kept_box_bias(keep_idx, grid[1])
         else:
             _, vision_full = self._get_vision_outputs(pixel_values)

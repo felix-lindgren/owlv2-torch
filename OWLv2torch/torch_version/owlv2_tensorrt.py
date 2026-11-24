@@ -45,6 +45,7 @@ except ImportError:  # pragma: no cover - optional dep
 timer = Timer()
 
 HEAD_OUTPUTS = ["pred_logits", "objectness_logits", "pred_boxes", "class_embeds", "image_feats"]
+BACK_OUTPUTS = ["pred_logits", "objectness_logits", "pred_boxes", "class_embeds", "image_feats"]
 
 
 if TRT_AVAILABLE:
@@ -96,6 +97,10 @@ if TRT_AVAILABLE:
                 return _TRT_TO_TORCH[trt_dtype]
             except KeyError as e:
                 raise TypeError(f"Unsupported TRT dtype: {trt_dtype}") from e
+
+        def tensor_names(self) -> set[str]:
+            """Every input and output tensor the engine declares."""
+            return {self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)}
 
         def max_shape(self, name: str) -> tuple:
             """Largest shape the engine's optimization profile accepts for input ``name``."""
@@ -161,9 +166,13 @@ class PaddingFreeDetectorTRT:
 
     Takes padding-free (or square) images and shared query embeddings
     ``[num_queries, text_dim]``; returns ``pred_logits``, ``objectness_logits``,
-    ``pred_boxes`` and ``token_index`` for the tokens that reach the heads (all of
-    them, or the pruned subset the engine was exported with).
+    ``pred_boxes``, ``token_index``, ``class_embeds`` and ``image_feats`` for the
+    tokens that reach the heads (all of them, or the pruned subset the engine was
+    exported with). Engines exported before the last two outputs existed return
+    None in their places (``has_embeddings`` is False).
     """
+
+    OUTPUTS = ["pred_logits", "objectness_logits", "pred_boxes", "token_index", "class_embeds", "image_feats"]
 
     def __init__(self, engine_path, device="cuda"):
         if TRTRunner is None:
@@ -171,13 +180,17 @@ class PaddingFreeDetectorTRT:
         self.runner = TRTRunner(
             engine_path,
             input_names=["image", "query_embeds"],
-            output_names=["pred_logits", "objectness_logits", "pred_boxes", "token_index"],
+            output_names=self.OUTPUTS,
             device=device,
             reuse_outputs=False,
         )
+        present = self.runner.tensor_names()
+        self.runner.output_names = [name for name in self.OUTPUTS if name in present]
+        self.has_embeddings = len(self.runner.output_names) == len(self.OUTPUTS)
 
     def __call__(self, pixel_values: torch.Tensor, query_embeds: torch.Tensor):
-        return self.runner(image=pixel_values.float(), query_embeds=query_embeds.float())
+        outputs = self.runner(image=pixel_values.float(), query_embeds=query_embeds.float())
+        return (*outputs, None, None) if not self.has_embeddings else tuple(outputs)
 
 
 def _fingerprints_match(current, saved) -> bool:
@@ -566,7 +579,7 @@ class OwlV2TRT(OwlV2):
         key = "detector" + json.dumps(config, sort_keys=True)
         return self.parameter_state(key, lambda: self._detector_parameters(config))
 
-    def _load_trt_detector(self, config, build: bool):
+    def _load_trt_detector(self, config, build: bool, _rebuilt: bool = False):
         engines = self._detector_engines(config)
         if not all(path.exists() for path in engines) and build and self._can_build():
             self._build_trt_detector(config, engines)
@@ -577,14 +590,25 @@ class OwlV2TRT(OwlV2):
             back = TRTRunner(
                 engines[1],
                 input_names=["tokens", "token_index", "query_embeds"],
-                output_names=["pred_logits", "objectness_logits", "pred_boxes"],
+                output_names=BACK_OUTPUTS,
                 reuse_outputs=False,
             )
+            present = back.tensor_names()
+            back.output_names = [name for name in BACK_OUTPUTS if name in present]
+            has_embeddings = len(back.output_names) == len(BACK_OUTPUTS)
             image_runner, query_runner = front, back
             runner = (front, back)
         else:
             runner = PaddingFreeDetectorTRT(engines[0])
+            has_embeddings = runner.has_embeddings
             image_runner = query_runner = runner.runner
+        if not has_embeddings and build and not _rebuilt and self._can_build():
+            # Exported before the engines returned class embeddings and head inputs (FLAME needs them).
+            print(f"{engines[-1].name} predates the class_embeds/image_feats outputs; rebuilding it")
+            del runner, image_runner, query_runner
+            for path in engines:
+                path.unlink(missing_ok=True)
+            return self._load_trt_detector(config, build, _rebuilt=True)
         fp_path = engines[-1].with_name(engines[-1].name + ".json")
         # An engine without a fingerprint is trusted, as for the other engines.
         if fp_path.exists():
@@ -600,6 +624,7 @@ class OwlV2TRT(OwlV2):
             "stale": False,
             "max_batch": image_runner.max_shape("image")[0],
             "max_queries": query_runner.max_shape("query_embeds")[0],
+            "has_embeddings": has_embeddings,
         }
 
     def _build_trt_detector(self, config, engines: list[Path]):
@@ -706,17 +731,24 @@ class OwlV2TRT(OwlV2):
         return not detector["stale"]
 
     def _detect_with_trt_detector(self, detector, pixel_values, query_embeds, query_mask):
+        """Outputs as the torch path's: ``class_embeds`` and, in the extras, the heads' input features
+        (``[B, rows, cols, D]`` for a padding-free grid, ``[B, tokens, D]`` when pruned). Both are
+        None for an engine exported before it returned them."""
         batch_size = pixel_values.shape[0]
         if detector["config"].get("parts"):
-            pred_logits, objectness_logits, pred_boxes = self._detect_with_trt_parts(
-                detector["runner"], pixel_values, query_embeds
-            )
+            outputs = self._detect_with_trt_parts(detector["runner"], pixel_values, query_embeds)
         else:
-            pred_logits, objectness_logits, pred_boxes, token_index = detector["runner"](pixel_values, query_embeds)
-            self.detection_token_index = token_index.long()
+            outputs = detector["runner"](pixel_values, query_embeds)
+            self.detection_token_index = outputs[3].long()
+            outputs = (*outputs[:3], *outputs[4:])
+        pred_logits, objectness_logits, pred_boxes = outputs[:3]
+        class_embeds, image_feats = (outputs[3], outputs[4]) if len(outputs) == 5 else (None, None)
+        if image_feats is not None and not detector["config"]:
+            rows, cols = (side // self.patch_size for side in pixel_values.shape[-2:])
+            image_feats = image_feats.view(batch_size, rows, cols, image_feats.shape[-1])
         pred_logits = self._mask_shared_queries(pred_logits, query_mask)
         text_features = query_embeds.to(pred_logits.dtype).unsqueeze(0).expand(batch_size, -1, -1)
-        return pred_logits, objectness_logits, pred_boxes, None, (None, text_features)
+        return pred_logits, objectness_logits, pred_boxes, class_embeds, (image_feats, text_features)
 
     def _detect_with_trt_parts(self, runners, pixel_values, query_embeds):
         """Front engine, token choice in torch, back engine.
@@ -746,9 +778,9 @@ class OwlV2TRT(OwlV2):
             )
             pad = (top.shape[1] - count) * slots
             outputs.append([torch.nn.functional.pad(out, (0, 0) * (out.ndim - 2) + (0, pad)) for out in part])
-        pred_logits, objectness_logits, pred_boxes = (torch.cat(outs) for outs in zip(*outputs))
-        pred_logits, objectness_logits = self.mask_padded_tokens(pred_logits, objectness_logits, valid)
-        return pred_logits, objectness_logits, pred_boxes
+        outputs = [torch.cat(outs) for outs in zip(*outputs)]
+        outputs[0], outputs[1] = self.mask_padded_tokens(outputs[0], outputs[1], valid)
+        return tuple(outputs)
 
     def load_token_scorer(self, path=None, keep=None, threshold=None, registers=None):
         super().load_token_scorer(path, keep=keep, threshold=threshold, registers=registers)
