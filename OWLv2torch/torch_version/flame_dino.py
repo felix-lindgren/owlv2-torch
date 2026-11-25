@@ -9,8 +9,8 @@ configuration is DINOv2-L at a 560 px long side through TensorRT with the Triton
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
+import re
+import types
 
 import numpy as np
 import torch
@@ -18,26 +18,56 @@ import torch.nn.functional as F
 from PIL import Image
 from torchvision.ops import roi_align
 
-DINO_REPO = Path("~/.cache/torch/hub/facebookresearch_dinov2_main").expanduser()
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+DINOV2_SIZES = {"s": "small", "b": "base", "l": "large", "g": "giant"}
 
 
-def sdpa_attention(self, x, attn_bias=None):
-    """DINOv2 attention through SDPA (the hub code falls back to naive attention without xFormers)."""
-    if attn_bias is not None:
-        raise AssertionError("nested tensors need xFormers")
-    B, N, C = x.shape
-    qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
-    x = F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2]).transpose(1, 2).reshape(B, N, C)
-    return self.proj_drop(self.proj(x))
+def dinov2_timm_name(name):
+    """The timm checkpoint for a DINOv2 hub-style name (``dinov2_vitl14``, ``dinov2_vitl14_reg``), else None."""
+    match = re.fullmatch(r"dinov2_vit([sblg])14(_reg)?", name)
+    if match is None:
+        return None
+    return f"vit_{DINOV2_SIZES[match[1]]}_patch14_{'reg4_' if match[2] else ''}dinov2.lvd142m"
+
+
+def _hub_pos_embed(self, x):
+    """timm ``_pos_embed`` with the DINOv2 hub's resize for the register-free ViTs (bicubic by scale
+    factor with a 0.1 offset, no antialiasing), so features match the original hub models.
+    ``x`` is the ``[B, H, W, C]`` patch embedding."""
+    B, H, W, C = x.shape
+    M = self.patch_embed.grid_size[0]
+    cls_pos, patch_pos = self.pos_embed[:, :1].float(), self.pos_embed[:, 1:].float()
+    if (H, W) != (M, M):
+        patch_pos = F.interpolate(patch_pos.reshape(1, M, M, C).permute(0, 3, 1, 2), mode="bicubic",
+                                  scale_factor=((H + 0.1) / M, (W + 0.1) / M), antialias=False)
+        patch_pos = patch_pos.permute(0, 2, 3, 1).reshape(1, H * W, C)
+    x = torch.cat((self.cls_token.expand(B, -1, -1), x.reshape(B, H * W, C)), dim=1)
+    return self.pos_drop(x + torch.cat((cls_pos, patch_pos), dim=1))
+
+
+def load_dinov2(name):
+    """A stock DINOv2 ViT from timm (Hugging Face ``timm/vit_*_patch14_*dinov2.lvd142m``), by hub-style name.
+
+    The register variants already resize position embeddings like the hub; the others get the hub's
+    resize patched in (timm's default differs slightly off the 518 px square)."""
+    import timm
+
+    timm_name = dinov2_timm_name(name)
+    if timm_name is None:
+        raise ValueError(f"Not a DINOv2 ViT name (dinov2_vit[sblg]14[_reg]): {name}")
+    model = timm.create_model(timm_name, pretrained=True, dynamic_img_size=True).eval()
+    if not model.no_embed_class:
+        model._pos_embed = types.MethodType(_hub_pos_embed, model)
+    return model
 
 
 class DinoRegions:
     """A DINO backbone on the whole image; per-box 2x2 ROI-Align of the final normalized patch tokens.
 
-    ``name`` is a DINOv2 hub entry (``dinov2_vitl14``) or ``timm:<model>`` (e.g.
-    ``timm:vit_large_patch16_dinov3.sat493m``), which uses that checkpoint's own mean/std.
+    ``name`` is a DINOv2 hub-style name (``dinov2_vitl14``, loaded from timm with the hub's
+    position-embedding resize, see ``load_dinov2``) or ``timm:<model>`` (e.g.
+    ``timm:vit_large_patch16_dinov3.sat493m``). Both use the checkpoint's own mean/std.
 
     ``timm:convnext_*`` (e.g. ``timm:convnext_tiny.dinov3_lvd1689m``) pools the stage maps at
     ``convnext_stages`` strides (16 and/or 32), each layer-normalized over channels (the
@@ -68,42 +98,33 @@ class DinoRegions:
             except ImportError as exc:
                 raise RuntimeError("Triton DINO ROIAlign requires the triton package") from exc
             self._adaptive_roi_align = adaptive_roi_align_2x2
-        if backend == "trt":
-            from OWLv2torch.torch_version.dinov2_tensorrt import DinoV2TRT, is_dinov2_hub_vit
-
-            if not is_dinov2_hub_vit(name):
-                raise ValueError(f"TensorRT requires a stock DINOv2 hub ViT, got {name}")
+        if backend == "trt" and dinov2_timm_name(name) is None:
+            raise ValueError(f"TensorRT requires a stock DINOv2 ViT (dinov2_vit[sblg]14[_reg]), got {name}")
         if name.startswith("timm:convnext"):
             if roi_backend != "torchvision":
                 raise ValueError("ConvNeXt regions use torchvision ROIAlign")
             self._init_convnext(name[5:], convnext_stages)
             return
+        import timm
+
         if name.startswith("timm:"):
-            import timm
-
-            self.model = timm.create_model(name[5:], pretrained=True, dynamic_img_size=True).eval().to(device)
-            config = timm.data.resolve_data_config({}, model=self.model)
-            self.mean = torch.tensor(config["mean"]).view(3, 1, 1)
-            self.std = torch.tensor(config["std"]).view(3, 1, 1)
-            self.patch = self.model.patch_embed.patch_size[0]
-            self.dim = self.model.embed_dim
-            prefix = self.model.num_prefix_tokens
-            self.patch_tokens = lambda x: self.model.forward_features(x)[:, prefix:]
-            return
-        os.environ.setdefault("XFORMERS_DISABLED", "1")
-        self.model = torch.hub.load(str(DINO_REPO), name, source="local").eval()
-        from dinov2.layers.attention import Attention, MemEffAttention
-
-        Attention.forward = sdpa_attention
-        MemEffAttention.forward = sdpa_attention
-        self.patch = self.model.patch_size
+            self.model = timm.create_model(name[5:], pretrained=True, dynamic_img_size=True).eval()
+        else:
+            self.model = load_dinov2(name)
+        config = timm.data.resolve_data_config({}, model=self.model)
+        self.mean = torch.tensor(config["mean"]).view(3, 1, 1)
+        self.std = torch.tensor(config["std"]).view(3, 1, 1)
+        self.patch = self.model.patch_embed.patch_size[0]
         self.dim = self.model.embed_dim
+        prefix = self.model.num_prefix_tokens
         if backend == "trt":
+            from OWLv2torch.torch_version.dinov2_tensorrt import DinoV2TRT
+
             self.patch_tokens = DinoV2TRT(name, self.model, long_side, device, trt_dir)
             # The engine holds the transformer weights. Only token preparation runs in torch.
-            self.model.blocks = torch.nn.ModuleList()
+            self.model.blocks = torch.nn.Sequential()
         else:
-            self.patch_tokens = lambda x: self.model.forward_features(x)["x_norm_patchtokens"]
+            self.patch_tokens = lambda x: self.model.forward_features(x)[:, prefix:]
         self.model.to(device)
 
     def _init_convnext(self, model_name, stages):

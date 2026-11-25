@@ -3,7 +3,7 @@
 ConvNeXt (timm DINOv3) trunks are exported with the same stage maps and norms as
 ``benchmark_flame_dino.py --dino-model timm:convnext_* --convnext-stages ...`` to an fp16 ONNX and a
 static-shape TensorRT engine (square ``long_side``: DIOR's 800x800 images all map to one shape).
-DINOv2 hub ViTs use the repo's TensorRT engine (``DinoV2TRT``) and the Triton ROIAlign, as in the
+DINOv2 ViTs (timm) use the repo's TensorRT engine (``DinoV2TRT``) and the Triton ROIAlign, as in the
 fast path. Every source pools the same proposal boxes from a real DIOR image. Stages are timed with
 CUDA events after warm-up; p50 over ``--iters``.
 

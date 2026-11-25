@@ -476,3 +476,25 @@ logs `logs/flame_api/`):
 | + DINOv2-L 560 | 0.4131 | 0.4134 | 0.4134 (0.4133) |
 
 ~0.4–0.5 s per image for 4 views with DINO (eval loop, 5070 Ti).
+
+## DINOv2 from timm; registers (2026-11-25)
+
+`DinoRegions` now loads the `dinov2_vit[sblg]14[_reg]` names from timm (`vit_*_patch14_[reg4_]dinov2.lvd142m`,
+Hugging Face) instead of the local `facebookresearch_dinov2` hub repo, in both the torch and TensorRT paths
+(`load_dinov2` in `flame_dino.py`). The register-free models get the hub's position-embedding resize (0.1 offset,
+no antialias) patched in. Patch tokens and pooled features are bit-identical to the hub path for ViT-L
+(torch and TRT), ViT-B and ViT-S reg4, the weights match the hub checkpoints exactly, and an engine built from the
+timm modules gives the same output as the hub-built one, so the existing `trt_engines/dinov2_*` stay valid.
+
+Registers: `fastpath_v2l_560_owltrt` with `--dino-model dinov2_vitl14_reg` (`run_v2l_reg_560.sh`, log
+`fastpath_v2l_reg_560_owltrt.{log,json}`). Controls are identical, so the comparison is paired.
+
+| `cat2_w0.25`, 3 seeds | v2-L | v2-L reg4 | Δ | Δ per seed |
+|---|---:|---:|---:|---|
+| dev300, identity | 0.3969 | 0.3959 | −0.0010 | −0.0004/−0.0016/−0.0012 |
+| dev300, rot TTA | 0.4217 | 0.4219 | +0.0002 | −0.0041/−0.0010/+0.0057 |
+| test500, identity | 0.3888 | 0.3887 | −0.0001 | +0.0011/+0.0004/−0.0017 |
+| test500, rot TTA | 0.4174 | 0.4170 | −0.0004 | +0.0019/−0.0014/−0.0015 |
+
+A tie within the TRT noise floor, at the same DINO cost (65.3 s for 4,400 views). Registers buy nothing for
+2x2 box pooling; keep `dinov2_vitl14`.

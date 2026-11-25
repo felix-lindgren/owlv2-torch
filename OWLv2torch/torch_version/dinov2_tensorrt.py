@@ -1,4 +1,4 @@
-"""TensorRT 11 backend for the DINOv2 hub ViTs used by FLAME."""
+"""TensorRT 11 backend for the stock DINOv2 ViTs used by FLAME (timm modules, see ``flame_dino.load_dinov2``)."""
 
 import re
 from pathlib import Path
@@ -21,7 +21,7 @@ def _build(model, max_patches, fp32_attention_accumulation):
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     dim = model.embed_dim
-    prefix = 1 + model.num_register_tokens
+    prefix = model.num_prefix_tokens
     tokens = network.add_input("tokens", trt.float32, (1, -1, dim))
     profile = builder.create_optimization_profile()
     profile.set_shape("tokens", (1, prefix + 1, dim), (1, prefix + max(1, max_patches * 3 // 4), dim),
@@ -87,22 +87,22 @@ def _build(model, max_patches, fp32_attention_accumulation):
         return linear(y, layer.proj)
 
     def mlp(x, layer):
-        if hasattr(layer, "w12"):  # ViT-g uses SwiGLU.
-            hidden = layer.w3.in_features
-            gates = shuffle(linear(x, layer.w12), (1, -1, 2, hidden))
+        if hasattr(layer, "gate_last"):  # ViT-g uses SwiGLU (timm SwiGLUPacked: gate first, then value).
+            if layer.gate_last:
+                raise ValueError("Expected a gate-first SwiGLU MLP")
+            hidden = layer.fc2.in_features
+            gates = shuffle(linear(x, layer.fc1), (1, -1, 2, hidden))
             gate, value = (gather(gates, i, 2) for i in range(2))
             sigmoid = network.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
             gate = elementwise(gate, sigmoid, trt.ElementWiseOperation.PROD)
-            return linear(elementwise(gate, value, trt.ElementWiseOperation.PROD), layer.w3)
+            return linear(elementwise(gate, value, trt.ElementWiseOperation.PROD), layer.fc2)
         x = network.add_activation(linear(x, layer.fc1), trt.ActivationType.GELU_ERF).get_output(0)
         return linear(x, layer.fc2)
 
     # These are the eval-mode DINOv2 blocks. Match torch autocast by preserving
     # the FP32 residual stream, LayerScale and layer norms around FP16 math.
     x = tokens
-    for block in model.blocks.modules():
-        if not hasattr(block, "ls1"):
-            continue  # The hub may group blocks in BlockChunk containers.
+    for block in model.blocks:
         x = residual(x, attention(cast(norm(x, block.norm1), trt.float16), block.attn), block.ls1)
         x = residual(x, mlp(cast(norm(x, block.norm2), trt.float16), block.mlp), block.ls2)
     x = norm(x, model.norm)
@@ -115,23 +115,26 @@ def _build(model, max_patches, fp32_attention_accumulation):
 
 
 class DinoV2TRT:
-    """Batch-one patch features from a stock DINOv2 hub checkpoint.
+    """Batch-one patch features from a stock DINOv2 ViT (a timm model with ``dynamic_img_size``).
 
-    Aspect ratio and positional interpolation follow the supplied torch model.
+    Aspect ratio and positional interpolation follow the supplied torch model, which keeps the
+    patch embedding and position embeddings; the engine runs the blocks and the final norm.
     The engine covers any patch grid up to the square at ``long_side``.
     """
 
     def __init__(self, name, model, long_side, device, output_dir="trt_engines"):
         if not is_dinov2_hub_vit(name):
-            raise ValueError(f"Unsupported DINOv2 hub model: {name}")
+            raise ValueError(f"Unsupported DINOv2 model: {name}")
+        if not model.dynamic_img_size:
+            raise ValueError("DINOv2 TensorRT needs a timm model created with dynamic_img_size=True")
         device = torch.device(device)
         if device.type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("DINOv2 TensorRT requires CUDA")
         if trt is None or not hasattr(trt.INetworkDefinition, "add_attention_v2"):
             raise RuntimeError("DINOv2 TensorRT requires TensorRT 11 with native attention support")
-        self.prepare_tokens = model.prepare_tokens_with_masks
-        self.prefix = 1 + model.num_register_tokens
-        self.max_patches = max(1, round(long_side / model.patch_size)) ** 2
+        self.prepare_tokens = lambda pixels: model.norm_pre(model._pos_embed(model.patch_embed(pixels)))
+        self.prefix = model.num_prefix_tokens
+        self.max_patches = max(1, round(long_side / model.patch_embed.patch_size[0])) ** 2
         with torch.cuda.device(device):
             gpu = torch.cuda.get_device_properties(device)
             gpu_name = re.sub(r"[^a-zA-Z0-9]+", "_", gpu.name).lower()

@@ -241,7 +241,7 @@ def main():
         from OWLv2torch.torch_version.dinov2_tensorrt import is_dinov2_hub_vit
 
         if not is_dinov2_hub_vit(args.dino_model):
-            parser.error("--dino-backend trt requires a stock DINOv2 hub ViT")
+            parser.error("--dino-backend trt requires a stock DINOv2 ViT (dinov2_vit[sblg]14[_reg])")
         if device.type != "cuda" or not torch.cuda.is_available():
             parser.error("--dino-backend trt requires CUDA")
     torch.backends.cuda.matmul.allow_fp16_accumulation = True
