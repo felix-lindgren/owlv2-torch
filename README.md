@@ -253,6 +253,25 @@ are any `flame_tta.VIEW_SETS` name (`identity`, `hflip`, `rot`, `d4`) or a list 
 view names; use `hflip` at most on upright photos. A saved FLAME file does not
 hold the DINO extractor: pass the same `dino=` to `Flame.load`.
 
+The default `alpha=8.0` suits domains where zero-shot OWLv2 is weak (such as
+DIOR), but over-weights the SVM on natural-image domains. Pass `alpha="auto"` to
+pick a single global `alpha` during `fit()` by 5-fold image-grouped out-of-fold
+mAP over the boxed support images (zero validation labels needed), and
+`multi_label=True` on natural/overlapping-part datasets so a patch can emit more
+than one query before per-class NMS:
+
+```python
+flame = Flame(model, queries, alpha="auto", multi_label=True)
+# After fit(), flame.alpha holds the chosen float and flame.alpha_tuning the OOF curve.
+```
+
+Across DIOR, Fashionpedia and COCO (OWLv2-base, 5 support images/class, 3 draws),
+`alpha="auto"` matched the dev-selected global `alpha` within 0.001 mAP
+(improving over `alpha=8` by +0.010 on Fashionpedia and +0.026 on COCO while
+matching DIOR), and `multi_label=True` added another +0.022 on Fashionpedia and
++0.007 on COCO. Leave `multi_label=False` on aerial imagery. Per-class `alpha`
+was tested and rejected (see [alpha findings](docs/flame-alpha-findings.md)).
+
 Boxed examples train a shared, regularized box-correction head by default when
 `fit()` runs. It uses `ridge=0.01`, `min_iou=0.3` and `strength=0.5`, retains at
 most four visual rows per matched object, and refreshes after more boxed

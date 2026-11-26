@@ -224,14 +224,26 @@ def _counts(flame):
 
 def _populate(flame, support, selections):
     flame.examples = [[] for _ in flame.queries]
-    for record, states in zip(support, selections):
+    flame._example_groups = [[] for _ in flame.queries]
+    flame._oof_records = []
+    if flame._auto_alpha:
+        from .flame_alpha import prepare_oof_record
+    for group_id, (record, states) in enumerate(zip(support, selections)):
         proposals = record[0]
         features = proposals[0]
         for c, state in enumerate(states):
-            flame._append(c, features[state["positive"].to(features.device)], 1)
-            flame._append(c, state["prototypes"], 1)
+            flame._append(c, features[state["positive"].to(features.device)], 1, group_id=group_id)
+            flame._append(c, state["prototypes"], 1, group_id=group_id)
             negatives = torch.cat((state["hard"], state["easy"]))
-            flame._append(c, features[negatives.to(features.device)], 0)
+            flame._append(c, features[negatives.to(features.device)], 0, group_id=group_id)
+        if flame._auto_alpha:
+            ignore_boxes = record[4] if len(record) == 5 else None
+            flame._oof_records.append(prepare_oof_record(
+                group_id, proposals[0], proposals[1], proposals[2], proposals[3],
+                record[1], record[2], ignore_boxes=ignore_boxes,
+            ))
+    flame._next_group_id = len(support)
+    flame._oof_dirty = bool(flame._auto_alpha and flame._oof_records)
 
 
 def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=0,

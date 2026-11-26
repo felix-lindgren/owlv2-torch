@@ -68,7 +68,8 @@ class Flame:
         model,
         queries: str | Sequence[str],
         *,
-        alpha: float = 8.0,
+        alpha: float | str = 8.0,
+        multi_label: bool = False,
         objectness_power: float = 1.0,
         svm_c: float = 1.0,
         batch_size: int = 8,
@@ -92,6 +93,16 @@ class Flame:
         dino_pool: str = "2x2",
     ):
         """``alpha`` weighs the SVM margin against the zero-shot logit; ``svm_c`` is C.
+
+        Pass ``alpha="auto"`` to choose a single global ``alpha`` automatically
+        during :meth:`fit` by 5-fold image-grouped out-of-fold mAP over the boxed
+        support examples (falling back to ``8.0`` when fewer than two boxed
+        support images are available).
+
+        ``multi_label=True`` lets a patch report more than one query before
+        per-class NMS in :meth:`detect` (like :meth:`OwlV2.select_detections`);
+        helpful on natural/overlapping-part datasets such as Fashionpedia and
+        COCO, leave ``False`` on aerial imagery.
 
         ``objectness_power`` raises OWLv2's objectness probability before it
         multiplies the class probability: scores are ``sigmoid(logit + alpha *
@@ -135,6 +146,18 @@ class Flame:
         (0.25 was best on DIOR) and ``dino_pool`` ``"2x2"`` (the flattened grid) or
         ``"mean"`` (its cell mean). It needs ``feature_source="class"`` and no APE.
         """
+        if isinstance(alpha, str):
+            if alpha != "auto":
+                raise ValueError(f"alpha must be a finite non-negative number or 'auto', got {alpha!r}")
+            self._auto_alpha = True
+            alpha_value = 8.0
+        else:
+            alpha_value = float(alpha)
+            if not math.isfinite(alpha_value) or alpha_value < 0:
+                raise ValueError("alpha must be a finite non-negative number or 'auto'")
+            self._auto_alpha = False
+        if not isinstance(multi_label, bool):
+            raise ValueError("multi_label must be a boolean")
         if not math.isfinite(objectness_power) or objectness_power < 0:
             raise ValueError("objectness_power must be finite and non-negative")
         if svm_backend not in {"sklearn", "torch", "nystrom", "rff"}:
@@ -164,7 +187,9 @@ class Flame:
             raise ValueError("FLAME needs one prediction per token; point-slot models are not supported")
         self.model = model.eval()
         self.queries = [queries] if isinstance(queries, str) else list(queries)
-        self.alpha = alpha
+        self.alpha = alpha_value
+        self.alpha_tuning = None
+        self.multi_label = multi_label
         self.objectness_power = float(objectness_power)
         self.svm_c = svm_c
         self.batch_size = batch_size
@@ -190,8 +215,12 @@ class Flame:
         tokens = tokenize(self.queries, context_length=16, truncate=True).to(self.device)
         with torch.inference_mode():
             self.text = model.get_text_features(tokens, tokens == 0).float()
-        # Per query: (embeddings, targets) of every labelled proposal.
+        # Per query: (embeddings, targets) of every labelled proposal, and its source-image group id.
         self.examples: list[list[tuple[torch.Tensor, ...]]] = [[] for _ in self.queries]
+        self._example_groups: list[list[int]] = [[] for _ in self.queries]
+        self._next_group_id = 0
+        self._oof_records: list[dict] = []
+        self._oof_dirty = False
         self.svms: list[dict | None] = [None] * len(self.queries)
         self._rbf_scorer_cache = None
         self.refiner = None
@@ -298,7 +327,7 @@ class Flame:
     def add_example(self, image, boxes, labels=None, *, hard_negatives: int = 50, random_negatives: int = 50,
                     max_positives_per_object: int | None = None,
                     uncovered_positive=None, exclude_own_negatives=False, ignore_boxes=None, ignore_ioa=0.5,
-                    views="identity"):
+                    views="identity", _group_id: int | None = None, _record_oof: bool = True):
         """Learn from one image whose ``boxes`` cover every instance of every query in it.
 
         ``labels`` gives each box's query index (default: all 0). An image with no
@@ -327,18 +356,22 @@ class Flame:
         from .flame_tta import map_boxes, resolve_views, view_image
 
         views = resolve_views(views)
+        if _group_id is None:
+            _group_id = self._next_group_id
+            self._next_group_id += 1
         if views != ("identity",):
             image = _load(image)
             source = torch.as_tensor(boxes, dtype=torch.float32).reshape(-1, 4)
             ignore = None if ignore_boxes is None else torch.as_tensor(ignore_boxes, dtype=torch.float32).reshape(-1, 4)
-            for view in views:
+            for idx, view in enumerate(views):
                 self.add_example(
                     view_image(view, image), map_boxes(view, source, image.width, image.height, inverse=False),
                     labels, hard_negatives=hard_negatives, random_negatives=random_negatives,
                     max_positives_per_object=max_positives_per_object, uncovered_positive=uncovered_positive,
                     exclude_own_negatives=exclude_own_negatives, ignore_ioa=ignore_ioa,
                     ignore_boxes=None if ignore is None else map_boxes(view, ignore, image.width, image.height,
-                                                                       inverse=False))
+                                                                       inverse=False),
+                    _group_id=_group_id, _record_oof=(view == "identity" or (idx == 0 and "identity" not in views)))
             return
         centers = None
         if uncovered_positive is not None or exclude_own_negatives:
@@ -350,14 +383,18 @@ class Flame:
                             max_positives_per_object=max_positives_per_object, visual_feats=visual,
                             patch_centers=centers, uncovered_positive=uncovered_positive,
                             exclude_own_negatives=exclude_own_negatives, ignore_boxes=ignore_boxes,
-                            ignore_ioa=ignore_ioa)
+                            ignore_ioa=ignore_ioa, group_id=_group_id, record_oof=_record_oof)
 
     def _add_proposals(self, proposals, boxes, labels=None, *, hard_negatives=50, random_negatives=50,
                        max_positives_per_object=None, visual_feats=None, patch_centers=None,
-                       uncovered_positive=None, exclude_own_negatives=False, ignore_boxes=None, ignore_ioa=0.5):
+                       uncovered_positive=None, exclude_own_negatives=False, ignore_boxes=None, ignore_ioa=0.5,
+                       group_id: int | None = None, record_oof: bool = True):
         """Add an example from cached proposals, using the same sampling as add_example."""
         from .flame_sampling import sample_proposals
 
+        if group_id is None:
+            group_id = self._next_group_id
+            self._next_group_id += 1
         states = sample_proposals(proposals, boxes, labels, len(self.queries), self._rng,
                                   hard_negatives=hard_negatives, random_negatives=random_negatives,
                                   max_positives_per_object=max_positives_per_object,
@@ -365,13 +402,21 @@ class Flame:
                                   exclude_own_negatives=exclude_own_negatives, ignore_boxes=ignore_boxes,
                                   ignore_ioa=ignore_ioa)
         for c, state in enumerate(states):
-            self._append(c, proposals[0][state["positive"]], 1)
-            self._append(c, state["prototypes"], 1)
-            self._append(c, proposals[0][torch.cat((state["hard"], state["easy"]))], 0)
+            self._append(c, proposals[0][state["positive"]], 1, group_id=group_id)
+            self._append(c, state["prototypes"], 1, group_id=group_id)
+            self._append(c, proposals[0][torch.cat((state["hard"], state["easy"]))], 0, group_id=group_id)
         self.sampling_config = dict(hard_negatives=hard_negatives, random_negatives=random_negatives,
                                     max_positives_per_object=max_positives_per_object,
                                     uncovered_positive=uncovered_positive,
                                     exclude_own_negatives=exclude_own_negatives, ignore_ioa=ignore_ioa)
+        if self._auto_alpha and record_oof:
+            from .flame_alpha import prepare_oof_record
+
+            self._oof_records.append(prepare_oof_record(
+                group_id, proposals[0], proposals[1], proposals[2], proposals[3],
+                boxes, labels, ignore_boxes=ignore_boxes,
+            ))
+            self._oof_dirty = True
         if self.box_refinement and visual_feats is not None:
             from .flame_boxes import BoxRefiner
 
@@ -462,15 +507,86 @@ class Flame:
         for cand, yes in zip(candidates, answers):
             self._append(cand.label, cand.embedding[None], int(bool(yes)))
 
-    def _append(self, c, embeds, target):
+    def _append(self, c, embeds, target, *, group_id: int | None = None):
         if len(embeds):
             self.examples[c].append((embeds.detach().half().cpu(),
                                      torch.full((len(embeds),), target, dtype=torch.int8)))
+            self._example_groups[c].append(-1 if group_id is None else int(group_id))
+
+    def _fit_class_svm(self, x: torch.Tensor, y: torch.Tensor, c: int):
+        x = x.float()
+        if x.shape[-1] != self.feature_dim:
+            raise ValueError("Stored examples do not match feature_source; extract support features again")
+        if y.min() == y.max():
+            return None
+        if self.ape_indices is not None:
+            x = x[:, self.ape_indices]
+            if self.ape_normalize:
+                x = torch.nn.functional.normalize(x, dim=-1)
+        mean, std = x.mean(0), x.std(0) + 1e-6
+        if self.feature_source == "combined" or self.dino is not None:
+            # Apply branch weights after standardization, which would
+            # otherwise cancel any constant scaling of the input features.
+            weight = self.visual_weight if self.dino is None else self.dino_weight
+            split, total = self.text.shape[-1], x.shape[-1]
+            std[:split] *= math.sqrt(split / ((1 - weight) * total))
+            std[split:] *= math.sqrt((total - split) / (weight * total))
+        z = (x - mean) / std
+        if self.svm_backend != "sklearn":
+            variance = float(z.double().var(correction=0))
+            gamma = 1.0 / (z.shape[1] * variance) if variance else 1.0
+            if self.svm_backend == "torch":
+                fitted = fit_rbf(z, y, gamma=gamma, c=self.svm_c, device=self.device,
+                                 max_iter=self.svm_max_iter, tol=self.svm_tol,
+                                 cache_size_mb=self.svm_cache_size_mb,
+                                 working_set_size=self.svm_working_set_size)
+            else:
+                from .flame_features import fit_approximate
+
+                fitted = fit_approximate(
+                    z, y, backend=self.svm_backend, gamma=gamma, c=self.svm_c,
+                    n_components=self.n_components, device=self.device,
+                    seed=self.svm_seed + c, max_iter=self.svm_max_iter,
+                )
+            return {"mean": mean, "std": std, **fitted}
+        from sklearn.svm import SVC
+
+        svc = SVC(C=self.svm_c, kernel="rbf", gamma="scale", class_weight="balanced")
+        svc.fit(z.numpy(), y.numpy())
+        return {
+            "mean": mean, "std": std, "gamma": float(svc._gamma),
+            "vectors": torch.as_tensor(svc.support_vectors_, dtype=torch.float32),
+            "coef": torch.as_tensor(svc.dual_coef_[0], dtype=torch.float32),
+            "bias": float(svc.intercept_[0]),
+        }
+
+    def tune_alpha(self, alphas: Sequence[float] | None = None, *, folds: int = 5):
+        """Select a single global ``alpha`` by K-fold image-grouped OOF mAP on boxed support.
+
+        Requires ``Flame(..., alpha="auto")`` so boxed support images record compact
+        out-of-fold evaluation views as they are added.
+        """
+        from .flame_alpha import DEFAULT_ALPHA_GRID, select_global_alpha
+
+        if not self._auto_alpha and not self._oof_records:
+            raise RuntimeError("tune_alpha requires Flame(..., alpha='auto') before adding boxed support")
+        grid = DEFAULT_ALPHA_GRID if alphas is None else tuple(float(a) for a in alphas)
+        if not grid or any(not math.isfinite(a) or a < 0 for a in grid):
+            raise ValueError("alphas must be non-empty finite non-negative numbers")
+        if folds < 2:
+            raise ValueError("folds must be at least 2")
+        info = select_global_alpha(self, grid, folds=folds)
+        self.alpha = info["alpha"]
+        self.alpha_tuning = info
+        self._oof_dirty = False
+        return self.alpha
 
     def fit(self):
         """Train classifiers and refresh the box head from newly added boxed support.
 
         Queries without positive and negative labels retain zero-shot scores.
+        When initialized with ``alpha="auto"``, also tunes the global ``alpha``
+        by 5-fold image-grouped out-of-fold mAP over the boxed support images.
         """
         self._rbf_scorer_cache = None
         self.ape_indices = None
@@ -488,55 +604,12 @@ class Flame:
             if not examples:
                 continue
             x, y = (torch.cat(t) for t in zip(*examples))
-            x = x.float()
-            if x.shape[-1] != self.feature_dim:
-                raise ValueError("Stored examples do not match feature_source; extract support features again")
-            if y.min() == y.max():
-                continue
-            if self.ape_indices is not None:
-                x = x[:, self.ape_indices]
-                if self.ape_normalize:
-                    x = torch.nn.functional.normalize(x, dim=-1)
-            mean, std = x.mean(0), x.std(0) + 1e-6
-            if self.feature_source == "combined" or self.dino is not None:
-                # Apply branch weights after standardization, which would
-                # otherwise cancel any constant scaling of the input features.
-                weight = self.visual_weight if self.dino is None else self.dino_weight
-                split, total = self.text.shape[-1], x.shape[-1]
-                std[:split] *= math.sqrt(split / ((1 - weight) * total))
-                std[split:] *= math.sqrt((total - split) / (weight * total))
-            z = (x - mean) / std
-            if self.svm_backend != "sklearn":
-                variance = float(z.double().var(correction=0))
-                gamma = 1.0 / (z.shape[1] * variance) if variance else 1.0
-                if self.svm_backend == "torch":
-                    fitted = fit_rbf(z, y, gamma=gamma, c=self.svm_c, device=self.device,
-                                     max_iter=self.svm_max_iter, tol=self.svm_tol,
-                                     cache_size_mb=self.svm_cache_size_mb,
-                                     working_set_size=self.svm_working_set_size)
-                else:
-                    from .flame_features import fit_approximate
-
-                    fitted = fit_approximate(
-                        z, y, backend=self.svm_backend, gamma=gamma, c=self.svm_c,
-                        n_components=self.n_components, device=self.device,
-                        seed=self.svm_seed + c, max_iter=self.svm_max_iter,
-                    )
-                self.svms[c] = {"mean": mean, "std": std, **fitted}
-                continue
-            from sklearn.svm import SVC
-
-            svc = SVC(C=self.svm_c, kernel="rbf", gamma="scale", class_weight="balanced")
-            svc.fit(z.numpy(), y.numpy())
-            self.svms[c] = {
-                "mean": mean, "std": std, "gamma": float(svc._gamma),
-                "vectors": torch.as_tensor(svc.support_vectors_, dtype=torch.float32),
-                "coef": torch.as_tensor(svc.dual_coef_[0], dtype=torch.float32),
-                "bias": float(svc.intercept_[0]),
-            }
+            self.svms[c] = self._fit_class_svm(x, y, c)
         missing = [q for q, s in zip(self.queries, self.svms) if s is None]
         if missing:
             print(f"[FLAME] no positive+negative examples for {missing}; those stay zero-shot")
+        if self._auto_alpha and self._oof_dirty:
+            self.tune_alpha()
         if self.refiner_config is not None:
             self.fit_refiner(**self.refiner_config)
         self._fit_box_examples()
@@ -638,6 +711,25 @@ class Flame:
             self._rbf_scorer_cache = cache
         return cache[1]
 
+    def _margins_from_svms(self, embeds, svms):
+        if self.ape_indices is not None:
+            embeds = embeds[:, self.ape_indices.to(embeds.device)]
+            if self.ape_normalize:
+                embeds = torch.nn.functional.normalize(embeds, dim=-1)
+        out = embeds.new_zeros((len(embeds), len(self.queries)))
+        for c, svm in enumerate(svms):
+            if svm is None:
+                continue
+            if svm.get("backend") == "rff":
+                x = (embeds - svm["mean"].to(embeds.device)) / svm["std"].to(embeds.device)
+                features = torch.cos(x @ svm["frequencies"].to(embeds.device)
+                                     + svm["phases"].to(embeds.device))
+                margin = features @ svm["coef"].to(embeds.device) + svm["bias"]
+            else:
+                margin = rbf_margin(svm, embeds)
+            out[:, c] = margin
+        return out
+
     def margins(self, embeds):
         """SVM decision margins ``[P, C]``; zero for queries without a classifier."""
         if self.ape_indices is not None:
@@ -679,7 +771,7 @@ class Flame:
         return torch.sigmoid(objectness).pow(self.objectness_power)[:, None]
 
     def detect(self, images, threshold: float = 0.01, top_k: int = 100, nms: float | None = 0.5,
-               tta="identity"):
+               tta="identity", multi_label: bool | None = None):
         """Return ``(boxes xyxy, scores, labels)`` for one image, or a list of them for a list.
 
         Refined scores are low in absolute terms: F1 peaked at thresholds of
@@ -691,9 +783,11 @@ class Flame:
         IoU 0.55), then applies ``threshold`` and ``top_k`` to the fused boxes.
         ``"rot"`` (4 views) on nadir aerial imagery; rotations are off-distribution
         for upright photos (use ``"hflip"`` there, if anything).
+        ``multi_label`` overrides the instance's :attr:`multi_label` setting when given.
         """
         from .flame_tta import fuse_views, map_boxes, resolve_views, view_image
 
+        ml = self.multi_label if multi_label is None else bool(multi_label)
         views = resolve_views(tta)
         single = not isinstance(images, (list, tuple))
         images = [images] if single else list(images)
@@ -702,7 +796,8 @@ class Flame:
             for embeds, visual, logits, objectness, boxes in self.proposal_features(images):
                 scores = self.scores(self.select_features(embeds, visual), logits, objectness)
                 boxes = self.refine_boxes(visual, boxes)
-                results.append(tuple(t.cpu() for t in select_detections(boxes, scores, threshold, top_k, nms)))
+                results.append(tuple(t.cpu() for t in select_detections(boxes, scores, threshold, top_k, nms,
+                                                                        multi_label=ml)))
             return results[0] if single else results
         for image in images:
             image = _load(image)
@@ -711,7 +806,8 @@ class Flame:
             for view, (embeds, visual, logits, objectness, boxes) in zip(views, outputs):
                 scores = self.scores(self.select_features(embeds, visual), logits, objectness)
                 boxes = self.refine_boxes(visual, boxes)
-                kept_boxes, kept_scores, kept_labels = select_detections(boxes, scores, 0.0, top_k, nms)
+                kept_boxes, kept_scores, kept_labels = select_detections(boxes, scores, 0.0, top_k, nms,
+                                                                         multi_label=ml)
                 per_view.append((map_boxes(view, kept_boxes, image.width, image.height, inverse=True).cpu(),
                                  kept_scores.cpu(), kept_labels.cpu()))
             boxes, scores, labels = fuse_views(per_view, top_k)
@@ -723,7 +819,9 @@ class Flame:
         """Save training banks, settings and the box head; :meth:`load` refits classifiers.
 
         A DINO extractor is not saved: pass the same ``dino=`` to :meth:`load`."""
-        torch.save({"queries": self.queries, "alpha": self.alpha, "objectness_power": self.objectness_power,
+        torch.save({"queries": self.queries, "alpha": self.alpha,
+                    "auto_alpha": self._auto_alpha, "alpha_tuning": self.alpha_tuning,
+                    "multi_label": self.multi_label, "objectness_power": self.objectness_power,
                     "svm_c": self.svm_c,
                     "svm_backend": self.svm_backend, "n_components": self.n_components,
                     "svm_max_iter": self.svm_max_iter, "svm_seed": self.svm_seed,
@@ -752,7 +850,7 @@ class Flame:
                                               "ape_channels", "ape_similarity_weight", "ape_source",
                                               "ape_normalize", "feature_source", "visual_weight",
                                               "visual_normalize", "box_refinement", "objectness_power",
-                                              "dino_weight", "dino_pool")
+                                              "multi_label", "dino_weight", "dino_pool")
                    if key in state}
         # Files predating backend selection were fitted with sklearn.
         options.setdefault("svm_backend", "sklearn")
@@ -763,11 +861,16 @@ class Flame:
             raise ValueError("Changing checkpoint feature_source requires re-extracting support features")
         if saved_source != "class" and options.get("visual_normalize", True) != state.get("visual_normalize", True):
             raise ValueError("Changing checkpoint visual_normalize requires re-extracting support features")
-        flame = cls(model, state["queries"], alpha=state["alpha"], svm_c=state["svm_c"], **options)
+        alpha_arg = options.pop("alpha", state["alpha"])
+        flame = cls(model, state["queries"], alpha=alpha_arg, svm_c=state["svm_c"], **options)
+        if "alpha" not in kwargs and state.get("auto_alpha"):
+            flame._auto_alpha = True
+            flame.alpha_tuning = state.get("alpha_tuning")
         if flame.dino_dim != state.get("dino_dim", 0):
             raise ValueError(f"Saved with a {state.get('dino_dim', 0)}-wide DINO block; pass the same dino= to load "
                              f"(got {flame.dino_dim})")
         flame.examples = state["examples"]
+        flame._example_groups = [[-1] * len(chunks) for chunks in flame.examples]
         flame.sampling_config = state.get("sampling_config")
         flame.box_examples = state.get("box_examples", [])
         flame._box_examples_dirty = state.get("box_examples_dirty", False)
@@ -791,8 +894,30 @@ class Flame:
         return flame.fit()
 
 
-def select_detections(boxes, scores, threshold: float = 0.01, top_k: int = 100, nms: float | None = 0.5):
-    """Give each patch its best query, then threshold, per-class NMS and keep the ``top_k`` best."""
+def select_detections(boxes, scores, threshold: float = 0.01, top_k: int = 100, nms: float | None = 0.5, *,
+                      multi_label: bool = False):
+    """Select detections from ``scores [P, C]`` via per-class NMS and a global ``top_k`` cap.
+
+    By default (``multi_label=False``), each patch keeps only its highest-scoring
+    query before thresholding and NMS. With ``multi_label=True``, a patch may
+    emit multiple queries (bounded to ``max(top_k * 10, 1000)`` pre-NMS candidates).
+    """
+    if multi_label:
+        flat = scores.reshape(-1)
+        pre_k = min(max(top_k * 10, 1000), flat.numel())
+        if pre_k == 0:
+            return boxes[:0], scores.new_empty(0), torch.empty(0, dtype=torch.long, device=scores.device)
+        vals, idx = torch.topk(flat, pre_k)
+        if threshold > 0:
+            above = vals >= threshold
+            vals, idx = vals[above], idx[above]
+        num_classes = scores.shape[1]
+        cand_boxes = boxes[idx // num_classes]
+        labels = idx % num_classes
+        if nms and len(vals):
+            keep = batched_nms(cand_boxes, vals, labels, nms)[:top_k]
+            return cand_boxes[keep], vals[keep], labels[keep]
+        return cand_boxes[:top_k], vals[:top_k], labels[:top_k]
     scores, labels = scores.max(1)
     keep = (scores >= threshold).nonzero()[:, 0]
     if nms:
