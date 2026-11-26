@@ -447,6 +447,14 @@ BUNDLED_TOKEN_SCORERS = {
     "large": _WEIGHTS / "objectness_scorer_large_b8.pt",
 }
 
+# Mean effective class-head logit scale (ELU(pre_elu) + 1) over 128 unlabelled
+# COCO train2017 images for the released pretrained weights (base: 25.492 + 1,
+# large: 22.795 + 1); see OwlV2.set_constant_logit_scale().
+PRETRAINED_CONSTANT_LOGIT_SCALES = {
+    "base": 26.492125,
+    "large": 23.794747,
+}
+
 # Compiled Encoder._run_tail per encoder; kept off the module so copies stay plain.
 _COMPILED_TAILS = weakref.WeakKeyDictionary()
 
@@ -775,6 +783,7 @@ class ClassPredictionHead(nn.Module):
         self.logit_shift = nn.Linear(self.query_dim, 1)
         self.logit_scale = nn.Linear(self.query_dim, 1)
         self.elu = nn.ELU()
+        self.constant_logit_scale: Optional[float] = None
 
     def forward(
         self,
@@ -796,11 +805,14 @@ class ClassPredictionHead(nn.Module):
         # Get class predictions
         pred_logits = torch.einsum("...pd,...qd->...pq", image_class_embeds, query_embeds)
         
-        # Apply a learnable shift and scale to logits
-        logit_shift = self.logit_shift(image_embeds) 
-        logit_scale = self.logit_scale(image_embeds)
-        logit_scale = self.elu(logit_scale) + 1
-        pred_logits = (pred_logits + logit_shift) * logit_scale
+        # Apply a learnable shift and (optionally constant) scale to logits
+        logit_shift = self.logit_shift(image_embeds)
+        if self.constant_logit_scale is not None:
+            pred_logits = (pred_logits + logit_shift) * self.constant_logit_scale
+        else:
+            logit_scale = self.logit_scale(image_embeds)
+            logit_scale = self.elu(logit_scale) + 1
+            pred_logits = (pred_logits + logit_shift) * logit_scale
 
         if query_mask is not None:
             if query_mask.ndim > 1:
@@ -982,6 +994,74 @@ class OwlV2(nn.Module):
         # assigning the safetensors-backed tensors avoids copying the full checkpoint
         # into the already allocated module parameters.
         self.load_state_dict(state_dict, strict=True, assign=True)
+        self._pretrained_logit_scale_fingerprint = self._logit_scale_fingerprint()
+
+    def _logit_scale_fingerprint(self) -> tuple[float, float, float, float]:
+        with torch.no_grad():
+            w = self.class_head.logit_scale.weight.double()
+            b = self.class_head.logit_scale.bias.double()
+            return (
+                float(w.sum().item()),
+                float(w.square().sum().item()),
+                float(b.sum().item()),
+                float(b.square().sum().item()),
+            )
+
+    def _logit_scale_is_pretrained(self) -> bool:
+        saved = getattr(self, "_pretrained_logit_scale_fingerprint", None)
+        if saved is None:
+            return False
+        current = self._logit_scale_fingerprint()
+        return all(math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6) for a, b in zip(current, saved))
+
+    @property
+    def constant_logit_scale(self) -> Optional[float]:
+        """Active constant class-head logit scale, or None for the learned per-patch scale."""
+        return self.class_head.constant_logit_scale
+
+    def set_constant_logit_scale(
+        self, enabled: bool = True, scale: Optional[float] = None
+    ) -> "OwlV2":
+        """Replace the pretrained class head's per-patch ``logit_scale`` with a constant (λ = 0).
+
+        In the released pretrained checkpoints, the per-patch ``logit_scale``
+        duplicates objectness and hurts ranking when combined with
+        ``sigmoid(objectness)^p``. Replacing it with the pretrained COCO-train
+        mean effective scale (``26.49`` for base, ``23.79`` for large) gives a
+        free zero-shot gain (largest on ``large``) and is neutral to slightly
+        positive under FLAME.
+
+        Pretrained weights only: supervised fine-tuning co-adapts
+        ``logit_scale`` with objectness and loses 0.4-1.35 AP if replaced, so
+        this refuses models loaded from a fine-tuned checkpoint or whose
+        ``class_head.logit_scale`` weights differ from the pretrained ones.
+
+        Call with ``enabled=False`` to restore the stock per-patch scale. Pass
+        ``scale`` (positive float) to override the default constant scale.
+        """
+        if not isinstance(enabled, bool):
+            raise TypeError(f"enabled must be a bool, got {type(enabled).__name__}")
+        if not enabled:
+            if scale is not None:
+                raise ValueError("Do not pass scale when enabled=False")
+            self.class_head.constant_logit_scale = None
+            return self
+        if self.fine_tuned:
+            raise RuntimeError(
+                "Constant logit scale is for the pretrained weights only; fine-tuned "
+                "checkpoints co-adapt logit_scale with objectness and lose accuracy when "
+                "it is replaced."
+            )
+        if not self._logit_scale_is_pretrained():
+            raise RuntimeError(
+                "class_head.logit_scale weights differ from the pretrained checkpoint; "
+                "constant logit scale is for the pretrained weights only."
+            )
+        value = PRETRAINED_CONSTANT_LOGIT_SCALES[self.model_type] if scale is None else float(scale)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"scale must be finite and positive, got {scale!r}")
+        self.class_head.constant_logit_scale = value
+        return self
     
     def set_gradient_checkpointing(
         self, enabled: bool = True, vision: bool = True, text: bool = True
@@ -1548,6 +1628,7 @@ class OwlV2(nn.Module):
             )
 
         self.fine_tuned = True
+        self.class_head.constant_logit_scale = None
         state = dict(checkpoint["model_state_dict"])
         lora = checkpoint.get("vision_lora") or checkpoint.get("merged_vision_lora") or {}
         own = self.state_dict()

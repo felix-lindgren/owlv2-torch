@@ -201,6 +201,8 @@ def apply_text_checkpoint(
             for name, value in model.state_dict().items():
                 if value.is_floating_point():
                     value.lerp_(pretrained[name].to(value.device), 1.0 - wise_alpha)
+    model.fine_tuned = True
+    model.class_head.constant_logit_scale = None
     return checkpoint
 
 
@@ -1252,6 +1254,11 @@ def main() -> None:
         "token. Helps natural images, slightly hurts DIOR.",
     )
     parser.add_argument(
+        "--constant-logit-scale", action="store_true",
+        help="Replace the pretrained class head's per-patch logit_scale with its COCO-train mean "
+        "(pretrained weights only; refused on fine-tuned checkpoints).",
+    )
+    parser.add_argument(
         "--prune-scorer", type=Path, default=None,
         help="Token pruning with a scorer from tools/arch_speedup/distill_scorer.py.",
     )
@@ -1281,9 +1288,11 @@ def main() -> None:
                          "--prune-scorer/--trt-detector-engine.")
     if args.student_checkpoint is not None:
         args.model_size = args.model_size or "base"
-    if args.trt_detector_engine is not None and (args.tensorrt or args.prune_scorer or args.checkpoint):
+    if args.trt_detector_engine is not None and (
+        args.tensorrt or args.prune_scorer or args.checkpoint or args.constant_logit_scale
+    ):
         raise SystemExit("--trt-detector-engine already holds the tower, heads and pruning of the "
-                         "original weights; drop --tensorrt/--prune-scorer/--checkpoint.")
+                         "original weights; drop --tensorrt/--prune-scorer/--checkpoint/--constant-logit-scale.")
 
     checkpoint = None
     if args.checkpoint:
@@ -1347,6 +1356,9 @@ def main() -> None:
     if checkpoint is not None:
         apply_text_checkpoint(model, checkpoint, wise_alpha=args.wise_alpha)
         print(f"Loaded fine-tuned weights from {args.checkpoint} (wise_alpha={args.wise_alpha})")
+    if args.constant_logit_scale:
+        model.set_constant_logit_scale()
+        print(f"Constant logit scale: {model.constant_logit_scale:.4f}")
     if args.prune_scorer is not None:
         model.load_token_scorer(args.prune_scorer, keep=args.prune_keep, threshold=args.prune_threshold)
         print(f"Token pruning: {model.token_pruning}")

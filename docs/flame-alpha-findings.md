@@ -78,9 +78,47 @@ OOF-picked global `alpha` per seed (`dev` best in parentheses):
    averages away per-class noise and automatically places aerial (`6–8`), fashion (`3–4`), and
    COCO (`0.5–1`) in the right regime with zero validation data.
 
+## Objectness power and constant logit scale
+
+Follow-up sweep (2026-11-26) across DIOR, DIOR + DINOv2-ViT-L/14, VOC2012, Fashionpedia, and COCO
+(`OWLv2TRT` base, `pad_drop=True`, `box_refinement=True`, 3 seeds; `logs/flame_alpha/objectness_power_benchmark.json`),
+plus base & large comparisons (`logs/flame_alpha/lambda_zero_benchmark.json`):
+
+- **`alpha` and `objectness_power` interact strongly.**
+  - At the legacy fixed `alpha=8.0`, `objectness_power=1.0` wins across domains (dropping to `0.5` loses
+    `−0.001` to `−0.005` on DIOR, VOC, Fashionpedia, and COCO because large `alpha * margin` relies on
+    stronger objectness damping to suppress background proposals). The constructor default therefore
+    stays `objectness_power=1.0`.
+  - Paired with `alpha="auto"`, **`objectness_power=0.5`** consistently improves natural-image domains
+    (`+0.002` to `+0.005` mAP across COCO, Fashionpedia, and VOC, on both base and large) and is
+    neutral to positive on aerial imagery (DIOR `+0.0032` with `λ=0`, `−0.0008` stock; DIOR + DINO
+    `+0.0036` stock, `−0.0014` `λ=0`), matching `OwlV2.select_detections(..., multi_label=True)`.
+  - Joint OOF selection over `(alpha, objectness_power)` underperforms fixed `0.5` because OOF
+    occasionally overfits to `p=0.0` on a single support draw (`−0.004` to `−0.006` on VOC and DIOR).
+- **Pretrained constant logit scale (`model.set_constant_logit_scale()`, `λ=0`):**
+  - Replaces the released pretrained class head's per-patch `logit_scale` with its COCO-train mean
+    effective scale (`26.49` base, `23.79` large). Free zero-shot gain (largest on `large`: `+0.75` AP
+    COCO rem. 4,500, `+0.85` Fashionpedia, `+1.22` M3FD vis; base `+0.74` Fashionpedia, `+0.10` COCO),
+    and neutral to slightly positive under FLAME (`+0.001` to `+0.003` with `alpha="auto", objectness_power=0.5`).
+  - **Pretrained weights only:** fine-tuned checkpoints co-adapt `logit_scale` with objectness and lose
+    `0.4–1.35` AP if replaced, so `set_constant_logit_scale()` refuses fine-tuned models.
+
+| Suite (`box_refinement=True`, `alpha="auto"`, mean of 3 seeds) | Mode | Head | `p=0.0` | `p=0.25` | **`p=0.5`** | `p=0.75` | `p=1.0` | Joint OOF `(α,p)` |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| DIOR (20 cls) | `sl` | stock | `0.3211` | `0.3228` | `0.3240` | `0.3223` | `0.3248` | `0.3231` |
+| DIOR (20 cls) | `sl` | `λ=0` | `0.3208` | `0.3237` | **`0.3278`** | `0.3265` | `0.3246` | `0.3240` |
+| DIOR + DINOv2-L | `sl` | stock | `0.3435` | `0.3491` | **`0.3520`** | `0.3507` | `0.3484` | `0.3520` |
+| DIOR + DINOv2-L | `sl` | `λ=0` | `0.3431` | `0.3496` | `0.3510` | **`0.3539`** | `0.3524` | `0.3534` |
+| VOC2012 (20 cls) | `ml` | stock | `0.7527` | `0.7580` | **`0.7651`** | `0.7646` | `0.7624` | `0.7624` |
+| VOC2012 (20 cls) | `ml` | `λ=0` | `0.7602` | `0.7614` | `0.7622` | **`0.7636`** | `0.7618` | `0.7623` |
+| Fashionpedia (46 cls) | `ml` | stock | `0.3251` | **`0.3258`** | `0.3234` | `0.3216` | `0.3215` | `0.3258` |
+| Fashionpedia (46 cls) | `ml` | `λ=0` | `0.3249` | **`0.3274`** | `0.3268` | `0.3254` | `0.3237` | `0.3274` |
+| COCO (80 cls) | `ml` | stock | `0.5235` | **`0.5249`** | `0.5234` | `0.5214` | `0.5188` | `0.5233` |
+| COCO (80 cls) | `ml` | `λ=0` | **`0.5249`** | `0.5246` | `0.5239` | `0.5222` | `0.5219` | `0.5240` |
+
 ## Library wiring
 
-Implemented in `OWLv2torch/torch_version/flame_alpha.py`, `flame.py`, and `flame_sampling.py`:
+Implemented in `OWLv2torch/torch_version/flame_alpha.py`, `flame.py`, `flame_sampling.py`, `owlv2.py`, and `owlv2_tensorrt.py`:
 
 - `Flame(..., alpha="auto")` records compact per-source-image OOF proposals (top-1000 by
   objectness plus IoU ≥ 0.3 GT matches, identity view per source image so `views="rot"` never
@@ -88,7 +126,9 @@ Implemented in `OWLv2torch/torch_version/flame_alpha.py`, `flame.py`, and `flame
   COCO-style mAP@[.5:.95] (no `pycocotools` runtime dependency).
 - `Flame(..., multi_label=True)` and `select_detections(..., multi_label=True)` allow multiple
   queries per patch before per-class NMS.
-- Both settings and `alpha_tuning` round-trip through `Flame.save()` / `Flame.load()`.
+- Both settings, `objectness_power`, and `alpha_tuning` round-trip through `Flame.save()` / `Flame.load()`.
+- `OwlV2.set_constant_logit_scale()` (opt-in, pretrained weights only) works on both torch and
+  `OwlV2TRT` (recomputing constant-scale logits from TRT features without rebuilding engines).
 
 ## Reproduce
 

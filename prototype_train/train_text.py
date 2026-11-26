@@ -926,6 +926,8 @@ def apply_text_checkpoint(model: OwlV2, checkpoint: dict) -> dict:
     unexpected = [key for key in incompatible.unexpected_keys if "token_scorer." not in key]
     if checkpoint_format in delta_formats and unexpected:
         raise RuntimeError(f"Unexpected checkpoint keys: {unexpected}")
+    model.fine_tuned = True
+    model.class_head.constant_logit_scale = None
     return checkpoint
 
 

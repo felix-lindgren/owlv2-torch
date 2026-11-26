@@ -96,6 +96,7 @@ untouched), so the code above runs as is:
 model.set_preprocessing(blur=0.5)                 # +0.011 COCO val mAP, same speed
 model.set_preprocessing(blur=0.5, pad_drop=True)  # also drop the padding: 1.4x on COCO's aspect mix
 model.set_preprocessing(blur=0.5, long_side=768)  # 1.6x faster again, -0.0065 COCO, nothing on DIOR
+model.set_constant_logit_scale()                  # pretrained only: constant class scale (large +0.0075 COCO, +0.0085 Fashionpedia)
 
 pixel_values = model.preprocess_image([image_a, image_b])  # cropped to the batch's largest grid
 ...
@@ -113,6 +114,14 @@ boxes = boxes.gather(1, token[..., None].expand(-1, -1, 4))
   `set_image_size`, which resamples them and breaks zero-shot accuracy).
 - `multi_label=True` lets a token report several classes: +0.004 COCO and
   +0.03 Fashionpedia mAP, −0.002 on DIOR, so leave it off for aerial images.
+- `set_constant_logit_scale()` (opt-in, pretrained weights only) replaces the
+  released class head's per-patch `logit_scale` with its COCO-train mean
+  (`26.49` base, `23.79` large). In the released weights, per-patch scale
+  duplicates objectness; replacing it helps zero-shot large (+0.0075 COCO,
+  +0.0085 Fashionpedia, +0.0122 M3FD vis) and base (+0.0074 Fashionpedia,
+  +0.001 COCO), and works on `OwlV2TRT` without rebuilding engines. Pass
+  `enabled=False` to restore stock behavior. It refuses fine-tuned checkpoints,
+  which co-adapt `logit_scale` with objectness and lose accuracy if replaced.
 
 Cropped (non-square) inputs run on the torch tower or, with `OwlV2TRT`, on a
 padding-free engine it builds itself. Batch images of similar aspect ratio
@@ -256,20 +265,23 @@ hold the DINO extractor: pass the same `dino=` to `Flame.load`.
 The default `alpha=8.0` suits domains where zero-shot OWLv2 is weak (such as
 DIOR), but over-weights the SVM on natural-image domains. Pass `alpha="auto"` to
 pick a single global `alpha` during `fit()` by 5-fold image-grouped out-of-fold
-mAP over the boxed support images (zero validation labels needed), and
-`multi_label=True` on natural/overlapping-part datasets so a patch can emit more
-than one query before per-class NMS:
+mAP over the boxed support images (zero validation labels needed), pair it with
+`objectness_power=0.5`, and enable `multi_label=True` on natural/overlapping-part
+datasets so a patch can emit more than one query before per-class NMS:
 
 ```python
-flame = Flame(model, queries, alpha="auto", multi_label=True)
+flame = Flame(model, queries, alpha="auto", objectness_power=0.5, multi_label=True)
 # After fit(), flame.alpha holds the chosen float and flame.alpha_tuning the OOF curve.
 ```
 
-Across DIOR, Fashionpedia and COCO (OWLv2-base, 5 support images/class, 3 draws),
+Across DIOR, VOC2012, Fashionpedia and COCO (5 support images/class, 3 draws),
 `alpha="auto"` matched the dev-selected global `alpha` within 0.001 mAP
 (improving over `alpha=8` by +0.010 on Fashionpedia and +0.026 on COCO while
-matching DIOR), and `multi_label=True` added another +0.022 on Fashionpedia and
-+0.007 on COCO. Leave `multi_label=False` on aerial imagery. Per-class `alpha`
+matching DIOR), `multi_label=True` added another +0.022 on Fashionpedia and
++0.007 on COCO, and `objectness_power=0.5` added a further +0.002 to +0.005 on
+natural images (while staying neutral to +0.003 on DIOR / DIOR+DINO). Leave
+`multi_label=False` on aerial imagery, and keep the constructor default
+`objectness_power=1.0` when using a fixed high `alpha=8.0`. Per-class `alpha`
 was tested and rejected (see [alpha findings](docs/flame-alpha-findings.md)).
 
 Boxed examples train a shared, regularized box-correction head by default when

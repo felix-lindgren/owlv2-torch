@@ -24,6 +24,7 @@ in torch (``export.PrunedDetectorFront`` / ``PrunedDetectorBack``).
 """
 
 import argparse
+from contextlib import contextmanager
 import json
 import warnings
 from pathlib import Path
@@ -345,12 +346,14 @@ class OwlV2TRT(OwlV2):
         if self.use_trt_heads and self.point_slot_head is None:
             # Only a fresh export is known to hold the current head weights; an
             # engine built from a pre-existing ONNX gets no fingerprint (trusted).
-            if self._ensure_engine(
-                self.heads_onnx_path,
-                self.heads_engine_path,
-                lambda path: export_detection_heads(self, path, fp16=self.fp16),
-                "heads",
-            ):
+            with self._stock_logit_scale():
+                built = self._ensure_engine(
+                    self.heads_onnx_path,
+                    self.heads_engine_path,
+                    lambda path: export_detection_heads(self, path, fp16=self.fp16),
+                    "heads",
+                )
+            if built:
                 self._write_heads_fingerprint()
 
     def _load_model(self, model_path):
@@ -421,7 +424,8 @@ class OwlV2TRT(OwlV2):
         for path in (self.heads_engine_path, self.heads_onnx_path):
             path.unlink(missing_ok=True)
         self.heads_onnx_path.parent.mkdir(parents=True, exist_ok=True)
-        export_detection_heads(self, str(self.heads_onnx_path), fp16=self.fp16)
+        with self._stock_logit_scale():
+            export_detection_heads(self, str(self.heads_onnx_path), fp16=self.fp16)
         if not self._can_build():
             return
         from OWLv2torch.torch_version.build_engine import build_engine
@@ -489,6 +493,8 @@ class OwlV2TRT(OwlV2):
         pred_logits, objectness_logits, pred_boxes, class_embeds, image_feats = self.trt_heads(
             vision_full=vision_full, query_embeds=query_embeds
         )
+        if self.class_head.constant_logit_scale is not None:
+            pred_logits = self._constant_scale_logits(class_embeds, image_feats, query_embeds)
         pred_logits = self._mask_shared_queries(pred_logits, query_mask)
         self.detection_token_index = None
 
@@ -496,6 +502,28 @@ class OwlV2TRT(OwlV2):
         feature_map = image_feats.view(batch_size, P, P, image_feats.shape[-1])
         text_features = query_embeds.to(pred_logits.dtype).unsqueeze(0).expand(batch_size, -1, -1)
         return pred_logits, objectness_logits, pred_boxes, class_embeds, (feature_map, text_features)
+
+    @contextmanager
+    def _stock_logit_scale(self):
+        """Suspend constant_logit_scale while exporting shared TRT engines."""
+        saved = self.class_head.constant_logit_scale
+        self.class_head.constant_logit_scale = None
+        try:
+            yield
+        finally:
+            self.class_head.constant_logit_scale = saved
+
+    def _constant_scale_logits(self, class_embeds, image_feats, query_embeds):
+        """Recompute class logits with ``class_head.constant_logit_scale`` from TRT features."""
+        scale = self.class_head.constant_logit_scale
+        q = query_embeds.to(device=class_embeds.device, dtype=torch.float32)
+        q = q / (torch.linalg.norm(q, dim=-1, keepdim=True) + 1e-6)
+        cos = torch.matmul(class_embeds.float(), q.transpose(0, 1))
+        shift_layer = self.class_head.logit_shift
+        w = shift_layer.weight.to(device=image_feats.device, dtype=torch.float32)
+        b = shift_layer.bias.to(device=image_feats.device, dtype=torch.float32)
+        shift = torch.nn.functional.linear(image_feats.float(), w, b)
+        return ((cos + shift) * scale).to(class_embeds.dtype)
 
     @staticmethod
     def _mask_shared_queries(pred_logits, query_mask):
@@ -641,7 +669,7 @@ class OwlV2TRT(OwlV2):
                   "workspace_gb": kwargs["workspace_gb"]}
         what = "pruned detector (front and back)" if config.get("parts") else "padding-free detector"
         print(f"Exporting OWLv2 {what} ONNX to {onnx_paths[0].parent}")
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), self._stock_logit_scale():
             if config.get("parts"):
                 export_pruned_detector_parts(
                     self, str(onnx_paths[0]), str(onnx_paths[1]), fp16=self.fp16, max_batch=kwargs["max_batch"]
@@ -712,6 +740,7 @@ class OwlV2TRT(OwlV2):
             and pixel_values.shape[0] <= detector["max_batch"]
             and pixel_values.is_cuda
             and query_embeds.device == pixel_values.device
+            and (self.class_head.constant_logit_scale is None or detector["has_embeddings"])
             and self._trt_detector_matches_weights(detector)
         )
         return detector if usable else None
@@ -743,6 +772,8 @@ class OwlV2TRT(OwlV2):
             outputs = (*outputs[:3], *outputs[4:])
         pred_logits, objectness_logits, pred_boxes = outputs[:3]
         class_embeds, image_feats = (outputs[3], outputs[4]) if len(outputs) == 5 else (None, None)
+        if not detector["config"].get("parts") and self.class_head.constant_logit_scale is not None:
+            pred_logits = self._constant_scale_logits(class_embeds, image_feats, query_embeds)
         if image_feats is not None and not detector["config"]:
             rows, cols = (side // self.patch_size for side in pixel_values.shape[-2:])
             image_feats = image_feats.view(batch_size, rows, cols, image_feats.shape[-1])
@@ -767,7 +798,11 @@ class OwlV2TRT(OwlV2):
         queries = query_embeds.float()
         self.detection_token_index = full_index if self.point_slot_head is None else None
         if valid is None:
-            return back(tokens=tokens, token_index=full_index.int(), query_embeds=queries)
+            outputs = back(tokens=tokens, token_index=full_index.int(), query_embeds=queries)
+            if self.class_head.constant_logit_scale is not None:
+                outputs = list(outputs)
+                outputs[0] = self._constant_scale_logits(outputs[3], outputs[4], queries)
+            return tuple(outputs)
         outputs = []
         slots = self.point_slot_grid ** 2
         for image, count in enumerate(valid.sum(1).tolist()):
@@ -779,6 +814,8 @@ class OwlV2TRT(OwlV2):
             pad = (top.shape[1] - count) * slots
             outputs.append([torch.nn.functional.pad(out, (0, 0) * (out.ndim - 2) + (0, pad)) for out in part])
         outputs = [torch.cat(outs) for outs in zip(*outputs)]
+        if self.class_head.constant_logit_scale is not None:
+            outputs[0] = self._constant_scale_logits(outputs[3], outputs[4], queries)
         outputs[0], outputs[1] = self.mask_padded_tokens(outputs[0], outputs[1], valid)
         return tuple(outputs)
 
