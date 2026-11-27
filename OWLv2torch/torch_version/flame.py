@@ -37,6 +37,7 @@ Two optional levers from the DIOR experiments (``docs/flame-dino-features-findin
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -223,6 +224,7 @@ class Flame:
         self._next_group_id = 0
         self._oof_records: list[dict] = []
         self._oof_dirty = False
+        self._loaded_without_oof = False
         self.svms: list[dict | None] = [None] * len(self.queries)
         self._rbf_scorer_cache = None
         self.refiner = None
@@ -570,6 +572,11 @@ class Flame:
         """
         from .flame_alpha import DEFAULT_ALPHA_GRID, select_global_alpha
 
+        if self._loaded_without_oof:
+            raise RuntimeError(
+                "tune_alpha cannot run on a loaded checkpoint whose prior support images have no saved OOF records; "
+                "refit from full support or keep the loaded alpha"
+            )
         if not self._auto_alpha and not self._oof_records:
             raise RuntimeError("tune_alpha requires Flame(..., alpha='auto') before adding boxed support")
         grid = DEFAULT_ALPHA_GRID if alphas is None else tuple(float(a) for a in alphas)
@@ -611,7 +618,15 @@ class Flame:
         if missing:
             print(f"[FLAME] no positive+negative examples for {missing}; those stay zero-shot")
         if self._auto_alpha and self._oof_dirty:
-            self.tune_alpha()
+            if self._loaded_without_oof:
+                warnings.warn(
+                    f"Skipping alpha='auto' re-tuning after Flame.load() because prior support images "
+                    f"have no saved OOF records; keeping alpha={self.alpha:g}.",
+                    stacklevel=2,
+                )
+                self._oof_dirty = False
+            else:
+                self.tune_alpha()
         if self.refiner_config is not None:
             self.fit_refiner(**self.refiner_config)
         self._fit_box_examples()
@@ -864,8 +879,18 @@ class Flame:
         if saved_source != "class" and options.get("visual_normalize", True) != state.get("visual_normalize", True):
             raise ValueError("Changing checkpoint visual_normalize requires re-extracting support features")
         alpha_arg = options.pop("alpha", state["alpha"])
+        preserve_auto = (
+            ("alpha" not in kwargs and state.get("auto_alpha"))
+            or (alpha_arg == "auto" and state.get("auto_alpha"))
+        )
+        if alpha_arg == "auto":
+            if not state.get("auto_alpha"):
+                raise ValueError(
+                    "Checkpoint was not saved with alpha='auto'; pass a numeric alpha or refit from support"
+                )
+            alpha_arg = state["alpha"]
         flame = cls(model, state["queries"], alpha=alpha_arg, svm_c=state["svm_c"], **options)
-        if "alpha" not in kwargs and state.get("auto_alpha"):
+        if preserve_auto:
             flame._auto_alpha = True
             flame.alpha_tuning = state.get("alpha_tuning")
         if flame.dino_dim != state.get("dino_dim", 0):
@@ -873,6 +898,7 @@ class Flame:
                              f"(got {flame.dino_dim})")
         flame.examples = state["examples"]
         flame._example_groups = [[-1] * len(chunks) for chunks in flame.examples]
+        flame._loaded_without_oof = any(bool(chunks) for chunks in flame.examples)
         flame.sampling_config = state.get("sampling_config")
         flame.box_examples = state.get("box_examples", [])
         flame._box_examples_dirty = state.get("box_examples_dirty", False)

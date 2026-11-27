@@ -96,7 +96,7 @@ untouched), so the code above runs as is:
 model.set_preprocessing(blur=0.5)                 # +0.011 COCO val mAP, same speed
 model.set_preprocessing(blur=0.5, pad_drop=True)  # also drop the padding: 1.4x on COCO's aspect mix
 model.set_preprocessing(blur=0.5, long_side=768)  # 1.6x faster again, -0.0065 COCO, nothing on DIOR
-model.set_constant_logit_scale()                  # pretrained only: constant class scale (large +0.0075 COCO, +0.0085 Fashionpedia)
+model.set_constant_logit_scale()                  # pretrained only: constant class scale (large +0.0075 COCO @ default p=0.5, +0.0085 Fashionpedia)
 
 pixel_values = model.preprocess_image([image_a, image_b])  # cropped to the batch's largest grid
 ...
@@ -116,12 +116,14 @@ boxes = boxes.gather(1, token[..., None].expand(-1, -1, 4))
   +0.03 Fashionpedia mAP, −0.002 on DIOR, so leave it off for aerial images.
 - `set_constant_logit_scale()` (opt-in, pretrained weights only) replaces the
   released class head's per-patch `logit_scale` with its COCO-train mean
-  (`26.49` base, `23.79` large). In the released weights, per-patch scale
-  duplicates objectness; replacing it helps zero-shot large (+0.0075 COCO,
-  +0.0085 Fashionpedia, +0.0122 M3FD vis) and base (+0.0074 Fashionpedia,
-  +0.001 COCO), and works on `OwlV2TRT` without rebuilding engines. Pass
-  `enabled=False` to restore stock behavior. It refuses fine-tuned checkpoints,
-  which co-adapt `logit_scale` with objectness and lose accuracy if replaced.
+  (`26.49` base, `23.79` large). It helps zero-shot large (+0.0075 COCO against
+  the default `multi_label` `p=0.5` scorer, or +0.0032 against stock with its
+  own tuned objectness power; +0.0085 Fashionpedia, +0.0122 M3FD vis) and base
+  on transfer sets (+0.0074 Fashionpedia; base COCO +0.001 is within noise),
+  with transfer gains appearing even without objectness (`p=0`). Works on
+  `OwlV2TRT` without rebuilding engines. Pass `enabled=False` to restore stock
+  behavior. It refuses fine-tuned checkpoints, which co-adapt `logit_scale` with
+  objectness and lose accuracy if replaced.
 
 Cropped (non-square) inputs run on the torch tower or, with `OwlV2TRT`, on a
 padding-free engine it builds itself. Batch images of similar aspect ratio
@@ -169,9 +171,11 @@ Large, same setup: `pad_drop` 0.5000 mAP at 32.0 ms (TensorRT) / 40.2 ms
   with `from_checkpoint`. A fine-tune needs its own scorer, trained with it
   (`train_text.py --prune-after`) or distilled with
   `tools/arch_speedup/distill_scorer.py`, and shipped with its checkpoint.
-- TensorRT mAP is within 0.0007 of torch on every row. Engines are built on
-  first use: one per fixed `keep`, and one front/back pair (split at the prune
-  block, token choice in torch) that serves every threshold.
+- TensorRT mAP is within 0.0007 of torch on every base row (within 0.0009 on
+  large). Engines are built when configured (`set_preprocessing`,
+  `load_token_scorer`, `set_token_pruning`): one per fixed `keep`, and one
+  front/back pair (split at the prune block, token choice in torch) that serves
+  every threshold.
 - The threshold is on the scorer's logit, so its scale belongs to the scorer:
   around -6 to -7 for the zero-shot scorers, around -4 for one trained with the
   model. Check `model.token_pruning` and the kept share on your own images.
@@ -278,8 +282,10 @@ Across DIOR, VOC2012, Fashionpedia and COCO (5 support images/class, 3 draws),
 `alpha="auto"` matched the dev-selected global `alpha` within 0.001 mAP
 (improving over `alpha=8` by +0.010 on Fashionpedia and +0.026 on COCO while
 matching DIOR), `multi_label=True` added another +0.022 on Fashionpedia and
-+0.007 on COCO, and `objectness_power=0.5` added a further +0.002 to +0.005 on
-natural images (while staying neutral to +0.003 on DIOR / DIOR+DINO). Leave
++0.003 to +0.007 on COCO (+0.003 with multi-label `alpha="auto"` at `p=1.0`,
++0.007 with dev-selected global `alpha`), and `objectness_power=0.5` added a
+further +0.002 to +0.005 on natural images (while staying neutral to +0.003 on
+DIOR / DIOR+DINO). Leave
 `multi_label=False` on aerial imagery, and keep the constructor default
 `objectness_power=1.0` when using a fixed high `alpha=8.0`. Per-class `alpha`
 was tested and rejected (see [alpha findings](docs/flame-alpha-findings.md)).

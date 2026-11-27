@@ -278,6 +278,7 @@ def select_global_alpha(
             flame.svm_backend == "torch"
             and flame.device.type == "cuda"
             and flame.ape_indices is None
+            and not torch.is_autocast_enabled()
         )
         scorer = RBFScorer(fold_svms, flame.device) if use_fast_scorer else None
         for idx, rec in enumerate(records):

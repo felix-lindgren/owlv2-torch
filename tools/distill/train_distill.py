@@ -462,10 +462,15 @@ def main():
     if args.resume is not None:
         resume_state = torch.load(args.resume, map_location="cpu", weights_only=False)
         saved = resume_state["args"]
+        defaults = vars(args)
         # The run's own settings; only these may change on resume.
-        keep = {"resume", "steps", "max_minutes", "workers", "log_every", "val_every", "coco_every", "save_every"}
-        overrides = {k: getattr(args, k) for k in keep}
-        args = argparse.Namespace(**{**saved, **overrides})
+        keep = {
+            "resume", "steps", "max_minutes", "workers", "log_every", "val_every",
+            "coco_every", "save_every", "compile", "compile_after",
+            "fp16_accumulation", "no_checkpoints", "eval_checkpoint",
+        }
+        overrides = {k: defaults[k] for k in keep}
+        args = argparse.Namespace(**{**defaults, **saved, **overrides})
         args.out_dir = Path(saved["out_dir"])
     if args.out_dir is None:
         raise SystemExit("--out-dir is required")
@@ -611,9 +616,14 @@ def main():
             print(f"teacher feature stats from {args.stats_batches} batches in {time.perf_counter() - t:.0f} s: "
                   f"|mean| max {mean.abs().max():.2f}, std min/median/max {std.min():.3f}/{std.median():.3f}/{std.max():.3f}")
     bank = None
-    if args.w_bank:
+    if args.w_bank or args.w_bank_bce:
         bank, bank_words = build_text_bank(detector, args.bank_size, args.seed, args.coco_ann)
         print(f"text bank: {len(bank_words)} words, e.g. {', '.join(bank_words[:8])}")
+    head_params = [p for m in detector.head_modules().values() for p in m.parameters()] if args.train_heads else []
+    heads_active = (not args.train_heads) or (step >= args.head_start_step)
+    if head_params and not heads_active:
+        for p in head_params:
+            p.requires_grad_(False)
     detector.train()
     if args.fp16_accumulation:
         torch.backends.cuda.matmul.allow_fp16_accumulation = True
@@ -640,6 +650,10 @@ def main():
             target = teacher.outputs(pixels)
         events[2].record()
         factor = lr_factor(step, args)
+        if head_params and not heads_active and step >= args.head_start_step:
+            for p in head_params:
+                p.requires_grad_(True)
+            heads_active = True
         head_factor = factor * min(1.0, max(0.0, (step - args.head_start_step + 1) / max(1, args.head_warmup_steps))) \
             if args.head_start_step > 0 else factor
         for group, lr in zip(optimizer.param_groups, base_lrs):

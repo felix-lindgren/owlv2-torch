@@ -87,6 +87,7 @@ def refine(args) -> None:
     views = VIEW_SETS[args.tta]
     rows = fuse_rows(np.concatenate([np.c_[dump[f"{args.scorer}|{v}"][:, :7], np.full(len(dump[f"{args.scorer}|{v}"]), i)]
                                      for i, v in enumerate(views)]), len(views))
+    rows = rows[np.argsort(rows[:, 0], kind="stable")]
     _, test, _, _ = dior(args.split, args.dataset)
     index = {int(i): n for n, i in enumerate(test["image_id"])}
     image_ids = np.unique(rows[:, 0]).astype(int)
@@ -199,11 +200,14 @@ def evaluate(args) -> None:
         a, b = results["original"]["per_class"][name], results["sam all"]["per_class"][name]
         print(f"{name:<26s} {a:>9.3f} {b:>7.3f} {b - a:>+7.3f}")
     if args.pick_classes:
-        gains = {n: results["sam all"]["per_class"][n] - results["original"]["per_class"][n] for n in names}
+        candidates = ["sam all", *(f"blend {b:g} all" for b in args.blends)]
+        pick_variant = max(candidates, key=lambda k: results[k]["overall"]["map"])
+        gains = {n: results[pick_variant]["per_class"][n] - results["original"]["per_class"][n] for n in names}
         picked = [n for n in names if gains[n] > args.min_gain]
-        print("picked:", picked)
+        print(f"picked ({pick_variant}):", picked)
         Path(args.pick_classes).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.pick_classes).write_text(json.dumps({"refined": args.refined, "split": args.split, "min_gain": args.min_gain,
+        Path(args.pick_classes).write_text(json.dumps({"refined": args.refined, "split": args.split,
+                                                       "variant": pick_variant, "min_gain": args.min_gain,
                                                        "picked": picked, "gains": gains}, indent=2) + "\n", encoding="utf-8")
     if args.save_metrics:
         Path(args.save_metrics).parent.mkdir(parents=True, exist_ok=True)

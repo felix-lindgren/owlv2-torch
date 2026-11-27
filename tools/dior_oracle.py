@@ -71,7 +71,7 @@ def oracles(rows: np.ndarray, gt_by_image: dict[int, tuple[torch.Tensor, torch.T
         seen.add(image_id)
         gt_boxes, gt_labels = gt_by_image.get(image_id, (torch.zeros((0, 4), dtype=torch.float64), torch.zeros(0)))
         if len(gt_boxes) == 0:
-            for k in ("class", "box", "class+box"):
+            for k in ("class", "class-near", "box", "class+box"):
                 out[k].append(group)
             continue
         det = torch.from_numpy(group)

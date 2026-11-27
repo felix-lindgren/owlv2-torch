@@ -109,8 +109,7 @@ def fuse_rows(rows: np.ndarray, n_views: int, top_k: int = TOP_K) -> np.ndarray:
     out = []
     order = np.lexsort((rows[:, 1], rows[:, 0]))
     rows = rows[order]
-    keys = rows[:, 0] * 1000 + rows[:, 1]
-    bounds = np.flatnonzero(np.diff(keys)) + 1
+    bounds = np.flatnonzero((np.diff(rows[:, 0]) != 0) | (np.diff(rows[:, 1]) != 0)) + 1
     for group in np.split(rows, bounds):
         boxes, scores = wbf_group(group[:, 2:6], group[:, 6], group[:, 7].astype(np.int64), n_views)
         block = np.empty((len(scores), 8))

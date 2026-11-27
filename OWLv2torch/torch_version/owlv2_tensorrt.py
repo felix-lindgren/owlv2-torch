@@ -221,8 +221,9 @@ class OwlV2TRT(OwlV2):
     missing, next to the vision engine unless ``detector_engine_path`` says
     otherwise. Each fixed keep is its own engine; an adaptive threshold (and any
     pruned tower with point slots) uses one front/back pair that serves every
-    threshold and keep. They return no ``class_embeds`` or feature map (None in
-    their places); ``detection_token_index`` maps the tokens to the full grid.
+    threshold and keep. Current engines also return ``class_embeds`` and the
+    heads' input features (None only for legacy engines exported before they
+    were added); ``detection_token_index`` maps the tokens to the full grid.
 
     :meth:`from_checkpoint` is the short way to a fine-tuned model: it keeps the
     checkpoint's engines in their own directory and builds the ones it needs.
@@ -334,27 +335,28 @@ class OwlV2TRT(OwlV2):
     def _ensure_artifacts(self):
         from OWLv2torch.torch_version.export import export_detection_heads, export_vision_tower
 
-        if self._ensure_engine(
-            self.onnx_path,
-            self.engine_path,
-            lambda path: export_vision_tower(self.vision_model, path, self.image_size, fp16=self.fp16),
-            "vision",
-        ):
-            self._vision_fingerprint_path().write_text(
-                json.dumps({"fingerprint": self._vision_fingerprint()})
-            )
-        if self.use_trt_heads and self.point_slot_head is None:
-            # Only a fresh export is known to hold the current head weights; an
-            # engine built from a pre-existing ONNX gets no fingerprint (trusted).
-            with self._stock_logit_scale():
-                built = self._ensure_engine(
-                    self.heads_onnx_path,
-                    self.heads_engine_path,
-                    lambda path: export_detection_heads(self, path, fp16=self.fp16),
-                    "heads",
+        with torch.inference_mode(False):
+            if self._ensure_engine(
+                self.onnx_path,
+                self.engine_path,
+                lambda path: export_vision_tower(self.vision_model, path, self.image_size, fp16=self.fp16),
+                "vision",
+            ):
+                self._vision_fingerprint_path().write_text(
+                    json.dumps({"fingerprint": self._vision_fingerprint()})
                 )
-            if built:
-                self._write_heads_fingerprint()
+            if self.use_trt_heads and self.point_slot_head is None:
+                # Only a fresh export is known to hold the current head weights; an
+                # engine built from a pre-existing ONNX gets no fingerprint (trusted).
+                with self._stock_logit_scale():
+                    built = self._ensure_engine(
+                        self.heads_onnx_path,
+                        self.heads_engine_path,
+                        lambda path: export_detection_heads(self, path, fp16=self.fp16),
+                        "heads",
+                    )
+                if built:
+                    self._write_heads_fingerprint()
 
     def _load_model(self, model_path):
         super()._load_model(model_path)
@@ -424,7 +426,7 @@ class OwlV2TRT(OwlV2):
         for path in (self.heads_engine_path, self.heads_onnx_path):
             path.unlink(missing_ok=True)
         self.heads_onnx_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._stock_logit_scale():
+        with torch.inference_mode(False), self._stock_logit_scale():
             export_detection_heads(self, str(self.heads_onnx_path), fp16=self.fp16)
         if not self._can_build():
             return
@@ -720,7 +722,8 @@ class OwlV2TRT(OwlV2):
     def _needs_trt_detector(self, pixel_values) -> bool:
         """The fixed-size engines cannot serve this input or this tower."""
         cropped = tuple(pixel_values.shape[-2:]) != (self.image_size, self.image_size)
-        return cropped or self._trt_prune() is not None
+        no_square_engines = self.preprocess_pad_drop and (self.trt is None or self.trt_heads is None)
+        return cropped or self._trt_prune() is not None or no_square_engines
 
     def _trt_detector_for(self, pixel_values, query_embeds):
         if not self._needs_trt_detector(pixel_values) or torch.is_grad_enabled():
@@ -819,8 +822,10 @@ class OwlV2TRT(OwlV2):
         outputs[0], outputs[1] = self.mask_padded_tokens(outputs[0], outputs[1], valid)
         return tuple(outputs)
 
-    def load_token_scorer(self, path=None, keep=None, threshold=None, registers=None):
-        super().load_token_scorer(path, keep=keep, threshold=threshold, registers=registers)
+    def load_token_scorer(self, path=None, keep=None, threshold=None, registers=None, min_keep=None):
+        super().load_token_scorer(
+            path, keep=keep, threshold=threshold, registers=registers, min_keep=min_keep
+        )
         self.prepare_trt_detector()
         return self
 
@@ -919,7 +924,8 @@ class OwlV2TRT(OwlV2):
             path.unlink(missing_ok=True)
         self.onnx_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"Exporting OWLv2 vision ONNX to {self.onnx_path}")
-        export_vision_tower(self.vision_model, str(self.onnx_path), self.image_size, fp16=self.fp16)
+        with torch.inference_mode(False):
+            export_vision_tower(self.vision_model, str(self.onnx_path), self.image_size, fp16=self.fp16)
         if not self._can_build():
             return
         from OWLv2torch.torch_version.build_engine import build_engine
@@ -974,7 +980,12 @@ class OwlV2TRT(OwlV2):
 
     def _get_vision_outputs(self, pixel_values):
         square = tuple(pixel_values.shape[-2:]) == (self.image_size, self.image_size)
-        fits = self.trt is not None and pixel_values.shape[0] <= self.trt.max_shape("image")[0]
+        fits = (
+            self.trt is not None
+            and not torch.is_grad_enabled()
+            and pixel_values.is_cuda
+            and pixel_values.shape[0] <= self.trt.max_shape("image")[0]
+        )
         if square and fits and self.trt_vision_matches_weights():
             return self.trt_inference(pixel_values)
         return self.vision_model(pixel_values)

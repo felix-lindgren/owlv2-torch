@@ -24,12 +24,26 @@ args = parser.parse_args()
 protocol = json.loads(args.base_protocol.read_text())
 full = json.loads(Path(args.annotations or protocol["annotations"]).read_text())
 support = {i for ids in protocol["support_image_ids"].values() for i in ids}
+extra_excluded = set()
+for path in args.exclude_image_ids:
+    data = json.loads(path.read_text())
+    if isinstance(data, list):
+        extra_excluded.update(data)
+    elif isinstance(data, dict):
+        if "images" in data:
+            extra_excluded.update(im["id"] for im in data["images"])
+        if "eval_image_ids" in data:
+            extra_excluded.update(data["eval_image_ids"])
+        if "support_image_ids" in data:
+            for ids in data["support_image_ids"].values():
+                extra_excluded.update(ids)
+excluded = support | extra_excluded
 names = {c["id"]: c["name"] for c in full["categories"]}
 by_image = defaultdict(list)
 for a in full["annotations"]:
     by_image[a["image_id"]].append(a)
 eligible = sorted(im["id"] for im in full["images"]
-                  if im["id"] not in support and by_image[im["id"]]
+                  if im["id"] not in excluded and by_image[im["id"]]
                   and not any(a.get("difficult", 0) or a.get("iscrowd", 0) for a in by_image[im["id"]])
                   and any(names[a["category_id"]] in protocol["classes"] for a in by_image[im["id"]]))
 chosen = set(random.Random(args.seed).sample(eligible, args.count))
@@ -40,7 +54,8 @@ args.output_annotations.write_text(json.dumps(subset) + "\n")
 protocol = {**protocol, "eval_annotations": str(args.output_annotations),
             "eval_image_root": protocol["support_image_root"], "eval_image_ids": sorted(chosen),
             "dev_selection": dict(seed=args.seed, count=args.count, eligible=len(eligible),
-                                  excluded_support_images=len(support))}
+                                  excluded_support_images=len(support),
+                                  excluded_extra_images=len(extra_excluded))}
 args.output_protocol.write_text(json.dumps(protocol, indent=1) + "\n")
 counts = Counter(names[a["category_id"]] for a in subset["annotations"])
 print(f"eligible {len(eligible)}; chosen {len(chosen)}; objects {len(subset['annotations'])}; "

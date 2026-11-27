@@ -222,11 +222,12 @@ def _counts(flame):
     return counts
 
 
-def _populate(flame, support, selections):
+def _populate(flame, support, selections, *, tune_oof: bool = True):
     flame.examples = [[] for _ in flame.queries]
     flame._example_groups = [[] for _ in flame.queries]
     flame._oof_records = []
-    if flame._auto_alpha:
+    record_oof = flame._auto_alpha and tune_oof
+    if record_oof:
         from .flame_alpha import prepare_oof_record
     for group_id, (record, states) in enumerate(zip(support, selections)):
         proposals = record[0]
@@ -236,14 +237,15 @@ def _populate(flame, support, selections):
             flame._append(c, state["prototypes"], 1, group_id=group_id)
             negatives = torch.cat((state["hard"], state["easy"]))
             flame._append(c, features[negatives.to(features.device)], 0, group_id=group_id)
-        if flame._auto_alpha:
+        if record_oof:
             ignore_boxes = record[4] if len(record) == 5 else None
             flame._oof_records.append(prepare_oof_record(
                 group_id, proposals[0], proposals[1], proposals[2], proposals[3],
                 record[1], record[2], ignore_boxes=ignore_boxes,
             ))
     flame._next_group_id = len(support)
-    flame._oof_dirty = bool(flame._auto_alpha and flame._oof_records)
+    flame._loaded_without_oof = False
+    flame._oof_dirty = bool(record_oof and flame._oof_records)
 
 
 def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=0,
@@ -347,7 +349,7 @@ def fit_support(flame, support, *, max_positives_per_object=None, mining_rounds=
                     changed += int((~torch.isin(selected, state["hard"])).sum())
                     total += budget
                     state["hard"] = selected
-        _populate(flame, support, selections)
+        _populate(flame, support, selections, tune_oof=False)
         if _counts(flame) != stats["initial_counts"]:
             raise RuntimeError("A mining round changed the positive or negative sample counts")
         _synchronize(flame.device)

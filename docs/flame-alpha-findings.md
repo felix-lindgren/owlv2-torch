@@ -18,7 +18,11 @@ class, 3 support seeds (`0/1/2`). Script: `tools/benchmark_flame_alpha.py`. Resu
   three domains, and beats the hardcoded `alpha=8` default by `+0.010` on Fashionpedia and
   `+0.026` on COCO while matching DIOR.
 - **Multi-label `select_detections` (`Flame(..., multi_label=True)`) is a large free gain on
-  natural images:** `+0.022` on Fashionpedia and `+0.007` on COCO over single-label `argmax`.
+  natural images:** `+0.022` on Fashionpedia (`0.3024 -> 0.3246` with `oof_global`) and `+0.007`
+  on COCO with dev-selected global `alpha` (`0.5157 -> 0.5227`). In the table below, `ml|oof_global`
+  on COCO (`0.5169`, `+0.001`) reused the single-label OOF `alpha`; the library's own multi-label OOF
+  (`Flame(..., alpha="auto", multi_label=True)`, shown in the follow-up table) reaches `0.5188` at
+  `p=1.0` (`+0.003`) and `0.5234` at `p=0.5`.
 
 ## Protocol
 
@@ -97,8 +101,10 @@ plus base & large comparisons (`logs/flame_alpha/lambda_zero_benchmark.json`):
     occasionally overfits to `p=0.0` on a single support draw (`−0.004` to `−0.006` on VOC and DIOR).
 - **Pretrained constant logit scale (`model.set_constant_logit_scale()`, `λ=0`):**
   - Replaces the released pretrained class head's per-patch `logit_scale` with its COCO-train mean
-    effective scale (`26.49` base, `23.79` large). Free zero-shot gain (largest on `large`: `+0.75` AP
-    COCO rem. 4,500, `+0.85` Fashionpedia, `+1.22` M3FD vis; base `+0.74` Fashionpedia, `+0.10` COCO),
+    effective scale (`26.49` base, `23.79` large). Free zero-shot gain on `large` (`+0.75` AP COCO
+    rem. 4,500 at the default `p=0.5` multi-label scorer, or `+0.32` AP against stock at its own
+    tuned objectness power; `+0.85` Fashionpedia, `+1.22` M3FD vis) and on transfer sets for `base`
+    (`+0.74` Fashionpedia; base COCO `+0.10` AP is within noise; transfer gains hold even at `p=0`),
     and neutral to slightly positive under FLAME (`+0.001` to `+0.003` with `alpha="auto", objectness_power=0.5`).
   - **Pretrained weights only:** fine-tuned checkpoints co-adapt `logit_scale` with objectness and lose
     `0.4–1.35` AP if replaced, so `set_constant_logit_scale()` refuses fine-tuned models.

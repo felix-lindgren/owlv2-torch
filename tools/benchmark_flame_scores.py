@@ -247,16 +247,21 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.selection_output:
         dev = [r for r in results if r["boxes"] == "box"]
-        best = max(dev, key=lambda r: (r["map"], -cells.index((r["neg"], r["alpha"], r["power"]))))
-        selection = dict(criterion="highest development mAP, box head on, support seeds " + str(args.seeds),
+        by_cell = defaultdict(list)
+        for r in dev:
+            by_cell[(r["neg"], r["alpha"], r["power"])].append(r["map"])
+        best_cell = max(by_cell, key=lambda c: (sum(by_cell[c]) / len(by_cell[c]), -cells.index(c)))
+        best_map = sum(by_cell[best_cell]) / len(by_cell[best_cell])
+        best_name = cell_name(*best_cell)
+        selection = dict(criterion="highest mean development mAP, box head on, support seeds " + str(args.seeds),
                          development_results=str(args.output),
                          development_image_paths=sorted(str(p) for p in eval_paths if p in
                                                         {(eval_root / im["file_name"]).resolve() for im in eval_images}),
-                         selected=dict(neg=best["neg"], alpha=best["alpha"], power=best["power"], name=best["name"],
-                                       development_map=best["map"]))
+                         selected=dict(neg=best_cell[0], alpha=best_cell[1], power=best_cell[2], name=best_name,
+                                       development_map=best_map))
         args.selection_output.parent.mkdir(parents=True, exist_ok=True)
         args.selection_output.write_text(json.dumps(selection, indent=2) + "\n")
-        print(f"SELECTED {best['name']} development mAP={best['map'] * 100:.3f}", flush=True)
+        print(f"SELECTED {best_name} development mAP={best_map * 100:.3f}", flush=True)
     else:
         payload["selected"] = sel["selected"]
     args.output.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")

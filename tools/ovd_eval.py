@@ -1449,6 +1449,7 @@ def main() -> None:
             "long_side": args.long_side,
             "pad_drop": args.pad_drop or args.long_side is not None,
             "multi_label": args.multi_label,
+            "constant_logit_scale": args.constant_logit_scale,
             "eval_max_detections": args.eval_max_detections,
             "full": full_metrics,
             "buckets": bucket_metrics,

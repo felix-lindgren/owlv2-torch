@@ -129,8 +129,8 @@ flag works with either DINO encoder backend and is recorded in the run JSON.
 
 ## Not done
 
-- DINOv2 with registers. Its weights are not cached locally.
-- Full DIOR test (everything below is on test mini500).
+- ~~DINOv2 with registers~~: done 2026-11-25 via `timm` (see "DINOv2 with registers" below; ties register-free).
+- ~~Full DIOR test~~: done 2026-11-24 (see "Full DIOR test" below).
 - ~~mAP through OWL in TensorRT~~: done 2026-11-24, lossless within noise (see "OWL in TensorRT" below).
 - Fashionpedia mAP with DINO (only its latency is measured).
 

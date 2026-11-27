@@ -1,7 +1,8 @@
 # Run plan — remaining few-shot levers on DIOR
 
-Written 2026-11-15. Nothing here has been run yet. Time figures marked
-"measured" come from `logs/rs_frozen/*.log`; the rest are estimates.
+Written 2026-11-15 as an upfront plan (later executed in the Nov 16–24 runs;
+see `docs/flame-dino-features-findings.md` and `logs/rs_frozen/`). Time figures
+marked "measured" come from `logs/rs_frozen/*.log`; the rest are estimates.
 
 ## Baseline to beat
 

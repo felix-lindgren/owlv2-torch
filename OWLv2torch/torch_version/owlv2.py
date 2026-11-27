@@ -572,8 +572,10 @@ class Encoder(nn.Module):
         if prune.get("threshold") is not None and not self.training:
             # Adaptive where forward() cannot pack (kv mode, windows, merging): as many
             # tokens as the neediest image of the batch has above the threshold.
+            floor = prune.get("min_keep")
+            floor_keep = keep if floor is None else min(num_patches, max(1, round(floor * budget)))
             need = int((priority > prune["threshold"]).sum(1).max())
-            keep = min(num_patches, max(keep, need))
+            keep = min(num_patches, max(floor_keep, need))
         order = priority.argsort(dim=1, descending=True)
         top = order[:, :keep].sort(dim=1).values
         gather = torch.cat([torch.zeros_like(top[:, :1]), top + 1], dim=1)
@@ -1024,12 +1026,14 @@ class OwlV2(nn.Module):
     ) -> "OwlV2":
         """Replace the pretrained class head's per-patch ``logit_scale`` with a constant (λ = 0).
 
-        In the released pretrained checkpoints, the per-patch ``logit_scale``
-        duplicates objectness and hurts ranking when combined with
-        ``sigmoid(objectness)^p``. Replacing it with the pretrained COCO-train
-        mean effective scale (``26.49`` for base, ``23.79`` for large) gives a
-        free zero-shot gain (largest on ``large``) and is neutral to slightly
-        positive under FLAME.
+        Replaces the released per-patch ``logit_scale`` with the pretrained
+        COCO-train mean effective scale (``26.49`` for base, ``23.79`` for
+        large). Gives a free zero-shot gain on ``large`` (``+0.0075`` COCO at
+        the default ``p=0.5`` multi-label scorer, ``+0.0032`` against stock at
+        its own tuned objectness power) and on out-of-distribution transfer
+        sets for both sizes (where gains hold even at ``p=0``; base COCO
+        ``+0.001`` is within noise), and is neutral to slightly positive under
+        FLAME.
 
         Pretrained weights only: supervised fine-tuning co-adapts
         ``logit_scale`` with objectness and loses 0.4-1.35 AP if replaced, so
@@ -1494,6 +1498,13 @@ class OwlV2(nn.Module):
         self.image_transform_fast = T.Compose([
             TorchScipyResize(image_size), T.Normalize(mean=OPENAI_CLIP_MEAN, std=OPENAI_CLIP_STD)
         ])
+        self.image_transform_accurate = T.Compose([
+            T.ToImage(),
+            T.ToDtype(torch.float32, scale=True),
+            SquarePad(),
+            ScipyResize(image_size),
+            T.Normalize(mean=OPENAI_CLIP_MEAN, std=OPENAI_CLIP_STD),
+        ])
         self.image_transform = self.image_transform_fast
         self.image_transform_unnormed = TorchScipyResize(image_size)
         return self
@@ -1648,12 +1659,15 @@ class OwlV2(nn.Module):
         return self
 
     def load_token_scorer(self, path=None, keep: Optional[float] = None, threshold: Optional[float] = None,
-                          registers: Optional[int] = None) -> "OwlV2":
+                          registers: Optional[int] = None, min_keep: Optional[float] = None) -> "OwlV2":
         """Prune with a scorer saved by ``tools/arch_speedup/distill_scorer.py``.
 
         Such a scorer is distilled from this model's own objectness on unlabelled
         images, so the tower weights stay the original ones. ``keep``,
-        ``threshold`` and ``registers`` override the values stored with it.
+        ``threshold``, ``min_keep`` and ``registers`` override the values stored
+        with it. When ``threshold`` is set without an explicit ``keep`` or
+        ``min_keep``, the adaptive floor defaults to ``0.02`` (matching
+        :meth:`set_token_pruning`) rather than the scorer's fixed-keep fraction.
 
         Without ``path`` the scorer shipped with the package is used. It belongs
         to the pretrained weights only: a fine-tuned model needs a scorer trained
@@ -1671,11 +1685,15 @@ class OwlV2(nn.Module):
         config = saved["config"]
         if config.get("model_type", "base") != self.model_type:
             raise ValueError(f"{path} is a scorer for OWLv2-{config.get('model_type', 'base')}, not {self.model_type}")
+        chosen_threshold = config.get("threshold") if threshold is None else threshold
+        if min_keep is None and chosen_threshold is not None and keep is None:
+            min_keep = config.get("min_keep", 0.02)
         self.enable_token_pruning(
             config["after"],
             config["keep"] if keep is None else keep,
             registers=config["registers"] if registers is None else registers,
-            threshold=config.get("threshold") if threshold is None else threshold,
+            threshold=chosen_threshold,
+            min_keep=min_keep,
         )
         self.vision_model.encoder.token_scorer.load_state_dict(saved["scorer"])
         return self
