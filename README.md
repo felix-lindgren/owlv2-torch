@@ -290,6 +290,28 @@ DIOR / DIOR+DINO). Leave
 `objectness_power=1.0` when using a fixed high `alpha=8.0`. Per-class `alpha`
 was tested and rejected (see [alpha findings](docs/flame-alpha-findings.md)).
 
+For experimental support-only proposal correction selection,
+call `fit_quality` in place of `add_example` and `fit`. Supply one fully annotated
+`(image_or_path, boxes_xyxy, query_indices)` triple per source image in image ID
+order. The method replaces the training bank and refits on all support after CV.
+
+```python
+flame = Flame(model, queries, svm_backend="torch", dino=dino, box_refinement=False)
+flame.fit_quality(support, folds=2, seed=0, rule="mean_effect", views="rot", tta="rot")
+print(flame.quality_tuning["selected"], flame.quality_tuning["effects"])
+boxes, scores, labels = flame.detect("test.jpg", tta="rot")
+```
+
+Use `views="identity", tta="hflip"` for upright images. Match detection TTA,
+NMS and top-k settings to the held-out predictions. The default `"mean_effect"`
+rule enables visual, foreground (`fgo`) and neighbor corrections independently
+when their average contribution is positive. Use `rule="best"` for the highest
+pooled support mAP among all eight combinations. Each fold fits separate heads
+and shares one detector pass per held-out view across all combinations.
+`quality_tuning` includes fold scores, pooled scores and effects in mAP units.
+A fold lacking both target classes for a quality head uses zero correction for
+that head. Save/load preserves the selection. Calling ordinary `fit()` clears it.
+
 Boxed examples train a shared, regularized box-correction head by default when
 `fit()` runs. It uses `ridge=0.01`, `min_iou=0.3` and `strength=0.5`, retains at
 most four visual rows per matched object, and refreshes after more boxed

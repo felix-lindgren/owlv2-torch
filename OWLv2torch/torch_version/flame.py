@@ -191,7 +191,6 @@ class Flame:
         self.model = model.eval()
         self.queries = [queries] if isinstance(queries, str) else list(queries)
         self.alpha = alpha_value
-        self.alpha_tuning = None
         self.multi_label = multi_label
         self.objectness_power = float(objectness_power)
         self.svm_c = svm_c
@@ -218,6 +217,18 @@ class Flame:
         tokens = tokenize(self.queries, context_length=16, truncate=True).to(self.device)
         with torch.inference_mode():
             self.text = model.get_text_features(tokens, tokens == 0).float()
+        self.box_refinement = box_refinement
+        from .flame_boxes import BoxRefiner
+
+        self.box_refiner_config = BoxRefiner().config
+        self.refiner_config = None
+        self._reset_support()
+
+    def _reset_support(self):
+        self._clear_quality()
+        self.alpha_tuning = None
+        if self._auto_alpha:
+            self.alpha = 8.0
         # Per query: (embeddings, targets) of every labelled proposal, and its source-image group id.
         self.examples: list[list[tuple[torch.Tensor, ...]]] = [[] for _ in self.queries]
         self._example_groups: list[list[int]] = [[] for _ in self.queries]
@@ -228,12 +239,7 @@ class Flame:
         self.svms: list[dict | None] = [None] * len(self.queries)
         self._rbf_scorer_cache = None
         self.refiner = None
-        self.refiner_config = None
         self.box_refiner = None
-        from .flame_boxes import BoxRefiner
-
-        self.box_refinement = box_refinement
-        self.box_refiner_config = BoxRefiner().config
         self.box_examples = []
         self._box_examples_dirty = False
         self.sampling_config = None
@@ -428,6 +434,30 @@ class Flame:
             self.box_examples.extend(head.prepare_support([(visual_feats, proposals[3], boxes)], device=self.device))
             self._box_examples_dirty = True
 
+    def _clear_quality(self):
+        self.quality_tuning = None
+        self._quality_heads = {}
+        self._quality_scorer = None
+
+    def fit_quality(self, support, *, rule="mean_effect", folds=2, seed=0, views="identity",
+                    tta="identity", top_k=100, nms=0.5):
+        """Replace support and select experimental proposal corrections by image-grouped CV.
+
+        Supply one (image or path, xyxy boxes, query indices) triple per fully annotated
+        image, sorted by image ID to reproduce the experiment's split. Pass None for
+        single-query labels. Set views for support augmentation and tta for held-out
+        prediction, then use the same tta, top_k and nms in detect.
+
+        With the torch SVM backend, fit all heads within each fold, pool held-out
+        detections and evaluate all eight combinations of visual, fgo and neighbors.
+        "mean_effect" enables each positive average contribution. "best" selects the
+        highest pooled mAP. Refit on all images and expose diagnostics in quality_tuning.
+        A subsequent ordinary fit clears these corrections.
+        """
+        from .flame_quality import fit_quality
+
+        return fit_quality(self, support, rule, folds, seed, views, tta, top_k, nms)
+
     def fit_support(self, support, *, max_positives_per_object=None, mining_rounds=0,
                     mining_nms=None, hard_negatives=50, random_negatives=50, seed=0,
                     uncovered_positive=None, exclude_own_negatives=False, ignore_ioa=0.5):
@@ -523,10 +553,7 @@ class Flame:
             raise ValueError("Stored examples do not match feature_source; extract support features again")
         if y.min() == y.max():
             return None
-        if self.ape_indices is not None:
-            x = x[:, self.ape_indices]
-            if self.ape_normalize:
-                x = torch.nn.functional.normalize(x, dim=-1)
+        x = self._ape_features(x)
         mean, std = x.mean(0), x.std(0) + 1e-6
         if self.feature_source == "combined" or self.dino is not None:
             # Apply branch weights after standardization, which would
@@ -597,6 +624,7 @@ class Flame:
         When initialized with ``alpha="auto"``, also tunes the global ``alpha``
         by 5-fold image-grouped out-of-fold mAP over the boxed support images.
         """
+        self._clear_quality()
         self._rbf_scorer_cache = None
         self.ape_indices = None
         if self.ape_channels is not None:
@@ -728,11 +756,15 @@ class Flame:
             self._rbf_scorer_cache = cache
         return cache[1]
 
-    def _margins_from_svms(self, embeds, svms):
+    def _ape_features(self, embeds):
         if self.ape_indices is not None:
             embeds = embeds[:, self.ape_indices.to(embeds.device)]
             if self.ape_normalize:
                 embeds = torch.nn.functional.normalize(embeds, dim=-1)
+        return embeds
+
+    def _margins_from_svms(self, embeds, svms):
+        embeds = self._ape_features(embeds)
         out = embeds.new_zeros((len(embeds), len(self.queries)))
         for c, svm in enumerate(svms):
             if svm is None:
@@ -749,10 +781,7 @@ class Flame:
 
     def margins(self, embeds):
         """SVM decision margins ``[P, C]``; zero for queries without a classifier."""
-        if self.ape_indices is not None:
-            embeds = embeds[:, self.ape_indices.to(embeds.device)]
-            if self.ape_normalize:
-                embeds = torch.nn.functional.normalize(embeds, dim=-1)
+        embeds = self._ape_features(embeds)
         scorer = self._rbf_scorer(embeds)
         if scorer is not None:
             return scorer(embeds)
@@ -770,16 +799,26 @@ class Flame:
             out[:, c] = margin
         return out
 
-    def scores(self, embeds, logits, objectness):
-        """Combine original logits with the SVM and optional refiner corrections."""
+    def scores(self, embeds, logits, objectness, *, visual_feats=None):
+        """Score proposals before NMS. A selected visual head requires visual_feats."""
+        if self._quality_heads:
+            from .flame_quality import deltas
+
+            if "visual" in self._quality_heads and visual_feats is None:
+                raise ValueError("Selected visual correction requires visual_feats from proposal_features")
+            near, fg = deltas(self, embeds, visual_feats)
+            objectness = objectness + near + fg
+        return self._class_probability(embeds, logits) * self._objectness_weight(objectness)
+
+    def _class_probability(self, embeds, logits):
         if self.refiner is not None:
             config = self.refiner_config
             correction = (self.alpha * config["svm_weight"] * self.margins(embeds)
                           if config["svm_weight"] else 0)
             if config["weight"]:
                 correction = correction + config["weight"] * self.refiner.margins(embeds)
-            return torch.sigmoid(logits + correction) * self._objectness_weight(objectness)
-        return torch.sigmoid(logits + self.alpha * self.margins(embeds)) * self._objectness_weight(objectness)
+            return torch.sigmoid(logits + correction)
+        return torch.sigmoid(logits + self.alpha * self.margins(embeds))
 
     def _objectness_weight(self, objectness):
         """``sigmoid(objectness) ** objectness_power`` as a column to broadcast over classes."""
@@ -809,27 +848,36 @@ class Flame:
         single = not isinstance(images, (list, tuple))
         images = [images] if single else list(images)
         results = []
+        neighbors = self.quality_tuning and "neighbors" in self.quality_tuning["selected"]
+
+        def finish(detections):
+            if neighbors:
+                from .flame_quality import rerank
+
+                detections = rerank(detections)
+            keep = detections[1] >= threshold
+            return tuple(t[keep] for t in detections)
+
         if views == ("identity",):
             for embeds, visual, logits, objectness, boxes in self.proposal_features(images):
-                scores = self.scores(self.select_features(embeds, visual), logits, objectness)
+                scores = self.scores(self.select_features(embeds, visual), logits, objectness, visual_feats=visual)
                 boxes = self.refine_boxes(visual, boxes)
-                results.append(tuple(t.cpu() for t in select_detections(boxes, scores, threshold, top_k, nms,
-                                                                        multi_label=ml)))
+                kept = select_detections(boxes, scores, 0.0 if neighbors else threshold, top_k, nms, multi_label=ml)
+                detections = tuple(t.cpu() for t in kept)
+                results.append(finish(detections) if neighbors else detections)
             return results[0] if single else results
         for image in images:
             image = _load(image)
             per_view = []
             outputs = self.proposal_features([view_image(view, image) for view in views])
             for view, (embeds, visual, logits, objectness, boxes) in zip(views, outputs):
-                scores = self.scores(self.select_features(embeds, visual), logits, objectness)
+                scores = self.scores(self.select_features(embeds, visual), logits, objectness, visual_feats=visual)
                 boxes = self.refine_boxes(visual, boxes)
                 kept_boxes, kept_scores, kept_labels = select_detections(boxes, scores, 0.0, top_k, nms,
                                                                          multi_label=ml)
                 per_view.append((map_boxes(view, kept_boxes, image.width, image.height, inverse=True).cpu(),
                                  kept_scores.cpu(), kept_labels.cpu()))
-            boxes, scores, labels = fuse_views(per_view, top_k)
-            keep = scores >= threshold
-            results.append((boxes[keep], scores[keep], labels[keep]))
+            results.append(finish(fuse_views(per_view, top_k)))
         return results[0] if single else results
 
     def save(self, path):
@@ -837,6 +885,7 @@ class Flame:
 
         A DINO extractor is not saved: pass the same ``dino=`` to :meth:`load`."""
         torch.save({"queries": self.queries, "alpha": self.alpha,
+                    "quality_tuning": self.quality_tuning, "quality_heads": self._quality_heads,
                     "auto_alpha": self._auto_alpha, "alpha_tuning": self.alpha_tuning,
                     "multi_label": self.multi_label, "objectness_power": self.objectness_power,
                     "svm_c": self.svm_c,
@@ -918,8 +967,12 @@ class Flame:
                 flame.fit()
             else:
                 flame._fit_box_examples()
-            return flame.fit_refiner(**config)
-        return flame.fit()
+            flame.fit_refiner(**config)
+        else:
+            flame.fit()
+        flame.quality_tuning = state.get("quality_tuning")
+        flame._quality_heads = state.get("quality_heads", {})
+        return flame
 
 
 def select_detections(boxes, scores, threshold: float = 0.01, top_k: int = 100, nms: float | None = 0.5, *,
