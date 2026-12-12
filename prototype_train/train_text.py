@@ -331,6 +331,26 @@ def build_classification_weights(
     return weights
 
 
+class EpochSeededDataset(torch.utils.data.Dataset):
+    """Reset each persistent worker's augmentation RNG on its first sample per epoch."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+        self.base_seed = None
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, key):
+        base_seed, index = key
+        if self.base_seed != base_seed:
+            seed = base_seed + torch.utils.data.get_worker_info().id
+            torch.default_generator.manual_seed(seed)
+            random.seed(seed)
+            self.base_seed = base_seed
+        return self.dataset[index]
+
+
 class TextQueryDetector(nn.Module):
     """OWLv2 wrapper with fixed evaluation prompts and variable training prompts."""
 
@@ -982,6 +1002,7 @@ def export_merged_lora_checkpoint(
 # the restored optimizer state, so a changed --vision-learning-rate is ignored
 # rather than applied.
 RESUME_CRITICAL_ARGS = (
+    "cache_aug_epochs",
     "model_type",
     "vision_blocks",
     "vision_lora_blocks",
@@ -1137,6 +1158,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Validation batch size. Defaults to --batch-size when omitted.",
     )
     parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument(
+        "--cache-aug-epochs", type=int, default=0,
+        help="Experimental. Cache the first N augmented epochs on GPU after the frozen "
+             "vision blocks and replay them for remaining steps. Cannot resume.",
+    )
+    parser.add_argument(
+        "--persistent-workers", action="store_true",
+        help="Reuse training workers across short epochs, retaining their RAM between epochs.",
+    )
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument(
         "--max-steps",
@@ -1147,6 +1177,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--eval-every-steps",
         type=int,
         help="Evaluate every N optimizer steps instead of using --eval-every.",
+    )
+    parser.add_argument(
+        "--eval-start-step",
+        type=int,
+        default=0,
+        help=(
+            "Skip scheduled validations and their best/last checkpoints before this "
+            "optimizer step. The schedule stays aligned to step zero. Always validate at the end."
+        ),
     )
     parser.add_argument(
         "--eval-max-batches",
@@ -1695,6 +1734,10 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("max_steps must be positive")
     if args.eval_every_steps is not None and args.eval_every_steps <= 0:
         raise ValueError("eval_every_steps must be positive")
+    if args.eval_start_step < 0:
+        raise ValueError("eval_start_step must be non-negative")
+    if args.cache_aug_epochs < 0:
+        raise ValueError("cache_aug_epochs must be non-negative")
     if args.eval_max_batches is not None and args.eval_max_batches <= 0:
         raise ValueError("eval_max_batches must be positive")
     if (args.general_val_annotations is None) != (args.general_val_images is None):
@@ -2174,6 +2217,9 @@ def main(argv: list[str] | None = None) -> None:
                 positions = torch.randint(len(pool), (count,), generator=generator)
             return [pool[int(position)] for position in positions]
 
+        persistent_loader = None
+        epoch_keys = []
+
         def make_train_loader(epoch: int, skip_batches: int = 0) -> DataLoader:
             """Build one epoch's loader over an explicit, resumable sample order.
 
@@ -2190,6 +2236,7 @@ def main(argv: list[str] | None = None) -> None:
             resume: a worker re-seeded at the start of a truncated epoch reaches
             a given sample at a different point in its stream.
             """
+            nonlocal persistent_loader
             generator = torch.Generator().manual_seed(args.seed * 1_000_003 + epoch)
             if args.category_stream_fraction is None:
                 order = torch.randperm(len(train_indices), generator=generator).tolist()
@@ -2205,8 +2252,18 @@ def main(argv: list[str] | None = None) -> None:
                 order = torch.randperm(len(full_epoch_indices), generator=generator).tolist()
                 full_epoch_indices = [full_epoch_indices[position] for position in order]
             epoch_indices = full_epoch_indices[skip_batches * args.batch_size :]
-            return DataLoader(
-                Subset(train_augmented, epoch_indices),
+            persist = args.persistent_workers and args.num_workers > 0
+            if persist:
+                # Match the base seed drawn by a fresh DataLoader iterator. Only
+                # the main process sees sampler changes, so send it with each index.
+                base_seed = torch.empty((), dtype=torch.int64).random_(generator=generator).item()
+                epoch_keys[:] = [(base_seed, index) for index in epoch_indices]
+                if persistent_loader is not None:
+                    return persistent_loader
+            loader = DataLoader(
+                EpochSeededDataset(train_augmented) if persist else Subset(train_augmented, epoch_indices),
+                sampler=epoch_keys if persist else None,
+                persistent_workers=persist,
                 batch_size=args.batch_size,
                 collate_fn=aug_collate_fn,
                 shuffle=False,
@@ -2216,6 +2273,10 @@ def main(argv: list[str] | None = None) -> None:
                 drop_last=True,
                 generator=generator,
             )
+            if persist:
+                persistent_loader = loader
+            return loader
+
         val_loader = DataLoader(
             val_dataset,
             batch_size=args.val_batch_size or args.batch_size,
@@ -2286,7 +2347,10 @@ def main(argv: list[str] | None = None) -> None:
             no_negative_classes=None,
         ):
             # Prompts are tokenised outside so a compiled step sees only tensors.
-            outputs = model.forward_object_detection(images, token_ids, token_ids == 0)
+            if replay is None:
+                outputs = model.forward_object_detection(images, token_ids, token_ids == 0)
+            else:
+                outputs = replay.detect(images, token_ids)
             return batched_text_query_losses(
                 outputs,
                 target_boxes,
@@ -2399,6 +2463,11 @@ def main(argv: list[str] | None = None) -> None:
         full_epoch_batches = len(train_indices) // args.batch_size
         if full_epoch_batches == 0:
             raise RuntimeError("The training loader is empty")
+        replay = None
+        if args.cache_aug_epochs:
+            from prototype_train.feature_replay import FeatureReplay
+
+            replay = FeatureReplay(model, args, full_epoch_batches)
         steps_per_epoch = (full_epoch_batches + accum_steps - 1) // accum_steps
 
         if resume_checkpoint is not None:
@@ -2543,7 +2612,8 @@ def main(argv: list[str] | None = None) -> None:
 
         for epoch in range(start_epoch, epochs_to_run):
             batch_offset = resume_batches_done if epoch == start_epoch else 0
-            train_loader = make_train_loader(epoch, batch_offset)
+            replaying = replay is not None and epoch >= args.cache_aug_epochs
+            train_loader = replay if replaying else make_train_loader(epoch, batch_offset)
             num_batches = len(train_loader)
             current_epoch_index = epoch
             current_epoch_batches_done = batch_offset
@@ -2574,7 +2644,7 @@ def main(argv: list[str] | None = None) -> None:
                     window_losses = {}
                 images = batch["images"].to(device, non_blocking=True)
                 targets = batch["targets"]
-                if batch_augmentor is not None:
+                if batch_augmentor is not None and not replaying:
                     mosaic_enabled = (
                         mosaic_stop_step is None or global_step < mosaic_stop_step
                     )
@@ -2593,6 +2663,8 @@ def main(argv: list[str] | None = None) -> None:
                     # Boolean indexing syncs, so this is skipped unless asked for.
                     targets, ignore_targets = split_ignore_targets(targets)
                 with torch.autocast(device_type=device.type, enabled=amp_enabled):
+                    if replay is not None and not replaying:
+                        images = replay.capture(images, targets)
                     if args.batched_loss:
                         ignore_boxes = ignore_valid = None
                         if ignore_targets is not None:
@@ -2674,6 +2746,7 @@ def main(argv: list[str] | None = None) -> None:
 
                 if (
                     args.eval_every_steps is not None
+                    and global_step >= args.eval_start_step
                     and global_step % args.eval_every_steps == 0
                 ):
                     run_validation(epoch + 1, global_step)
@@ -2706,6 +2779,7 @@ def main(argv: list[str] | None = None) -> None:
 
             should_evaluate_by_epoch = (
                 args.eval_every_steps is None
+                and global_step >= args.eval_start_step
                 and (
                     (args.eval_every > 0 and (epoch + 1) % args.eval_every == 0)
                     or epoch + 1 == epochs_to_run

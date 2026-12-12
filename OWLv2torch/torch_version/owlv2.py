@@ -684,7 +684,7 @@ class VisionTower(nn.Module):
         grid = positions[:, 1:].reshape(1, side, side, -1)[:, :rows, :cols]
         return torch.cat([positions[:, :1], grid.reshape(1, rows * cols, -1)], dim=1)
 
-    def forward(self, x, keep_idx=None, prune_force=None, key_bias=None):
+    def embed_patches(self, x):
         batch_size = x.shape[0]
         patch_embeds = self.patch_embedding(x)  # shape = [batch_size, num_channels, height, width]
         rows, cols = patch_embeds.shape[-2:]
@@ -693,7 +693,11 @@ class VisionTower(nn.Module):
         class_embeds = self.class_embedding.expand(batch_size, 1, -1)
         embeddings = torch.cat([class_embeds, patch_embeds], dim=1)
         embeddings = embeddings + self.grid_position_embedding(rows, cols)
-        embeddings = self.pre_layernorm(embeddings)
+        return self.pre_layernorm(embeddings)
+
+    def forward(self, x, keep_idx=None, prune_force=None, key_bias=None):
+        embeddings = self.embed_patches(x)
+        batch_size = embeddings.shape[0]
         if keep_idx is not None:
             # Token drop: only the CLS token and the listed patches enter the encoder.
             gather = torch.cat([torch.zeros_like(keep_idx[:, :1]), keep_idx + 1], dim=1)
@@ -1436,6 +1440,9 @@ class OwlV2(nn.Module):
                 box_bias = self.grid_box_bias(*grid)
                 local = torch.arange(grid[0] * grid[1], device=pixel_values.device)
                 self.detection_token_index = self.full_grid_index(local, grid[1]).expand(batch_size, -1)
+        return self._detection_heads(image_feats, feature_map, text_features, query_mask, box_bias, valid)
+
+    def _detection_heads(self, image_feats, feature_map, text_features, query_mask, box_bias, valid=None):
         if text_features.dtype != image_feats.dtype:
             text_features = text_features.to(dtype=image_feats.dtype)
 

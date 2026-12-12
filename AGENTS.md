@@ -9,3 +9,8 @@
   - `load_token_scorer()` for the pretrained weights on natural images (bundled scorer, 60% keep). On aerial tiles skip it or keep at least 80%. A fine-tune uses the scorer in its own checkpoint.
   - Encode the text queries once (`encode_detection_queries`) and call `forward_object_detection_from_embeddings`.
   - Padding drop and pruning change which tokens a cache holds (`detection_token_index` maps them to the full grid), so such a cache is not interchangeable with a full-grid one: rebuild the support and eval caches with the same settings, and record the settings with the cache. Pruning has not been measured on FLAME caches; padding drop and TensorRT have matched torch on detection mAP.
+
+## Exploratory FLAME teachers
+
+- Prefer cached augmentation for quick few-shot teacher sweeps with a frozen vision prefix. For DIOR base 10-shot, run `tools/dior_run_teacher_trial.sh RUN_NAME` (800 steps, 40 warmup, 8 cached epochs). See [measurements and constraints](docs/flame-teacher-replay.md). The FP16 bank alone needs 7.91 GiB. Recalculate for other datasets and models.
+- Rank trials by downstream FLAME validation on `final.pth`. The trainer's single validation batch is a smoke check. Use fresh augmentation and the full reference schedule for final comparisons, resume, or experiments that require new views every epoch. Cached 800 trailed the reference by 0.0102 FLAME mAP on one DIOR seed.

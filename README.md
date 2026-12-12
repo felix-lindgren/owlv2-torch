@@ -647,6 +647,28 @@ When `--max-steps` is set, the cosine schedule also advances per optimizer step.
 over the first N validation batches. A final evaluation is always run unless
 the last requested step was already evaluated.
 
+For few-shot FLAME teacher trials with short epochs, `--persistent-workers`
+keeps the training workers alive and reseeds their augmentations each epoch.
+It uses extra host memory between epochs and has no effect with `--num-workers 0`.
+To keep full validation coverage late in a 1,000-step run, use
+`--eval-start-step 700 --eval-every-steps 100`. This evaluates at steps
+700, 800, 900 and 1,000. Earlier steps cannot win checkpoint selection,
+and the first resumable `last.pth` is written at step 700.
+
+For DIOR base 10-shot screening, `tools/dior_run_teacher_trial.sh RUN_NAME`
+runs the [800-step cached recipe and full FLAME validation](docs/flame-teacher-replay.md).
+
+For experimental few-shot training, `--cache-aug-epochs 4` stores the first
+four epochs of augmented vision features in GPU memory. Those epochs count
+toward the training schedule. Later steps shuffle the stored views with their
+transformed boxes and labels, draw fresh prompts, and train the final vision
+blocks and detection heads. The bank uses FP16 and limits image augmentation
+diversity. Its size in bytes is
+`2 × cached epochs × images per epoch after drop_last × (patches + 1) × vision width`.
+Use a fresh supervised run with `--batched-loss --mosaic-prob 0` and a frozen
+prefix of plain vision blocks. Only the resulting model weights can be reused.
+The bank is process-local, so these runs cannot resume from `last.pth`.
+
 The trainer writes compact delta checkpoints to `text_checkpoints/best.pth` and
 `text_checkpoints/final.pth`. Load one on top of the same pretrained model:
 

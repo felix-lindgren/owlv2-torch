@@ -146,6 +146,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-size", default="base", choices=["base", "large"])
     p.add_argument("--tensorrt", action="store_true", help="Run the vision tower as a TensorRT engine.")
+    p.add_argument("--compile-fp16-accumulation", action="store_true",
+                   help="Compile the torch vision encoder and enable FP16 matmul accumulation on CUDA.")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2], help="FLAME support draws.")
     p.add_argument("--support-images", type=int, default=5)
     p.add_argument("--support-views", nargs="+", default=["none", "rot"], choices=["none", "hflip", "rot", "d4"])
@@ -174,6 +176,8 @@ def main() -> None:
                         "is 0.5; may exceed 1), named ..._B<s> / ..._C<s>.")
     p.add_argument("--blur", type=float, default=0.0,
                    help="set_preprocessing blur (0.5 for base on natural images, as benchmark_flame_dino's coco preset).")
+    p.add_argument("--pad-drop", action="store_true",
+                   help="Enable set_preprocessing(pad_drop=True) to drop all-padding patches on non-square inputs.")
     p.add_argument("--no-zero-shot", action="store_true", help="Skip the zero-shot scorer.")
     p.add_argument("--checkpoint", default=None,
                    help="train_text.py checkpoint to load (the 'zero-shot' scorer is then that model's text head).")
@@ -183,6 +187,8 @@ def main() -> None:
     p.add_argument("--shots-annotations", default="/mnt/datasets/sat/dior_coco/train/annotations.json",
                    help="COCO export train_text.py drew its shots from.")
     args = p.parse_args()
+    if args.compile_fp16_accumulation and (args.tensorrt or torch.device(args.device).type != "cuda"):
+        p.error("--compile-fp16-accumulation requires the torch CUDA backend")
 
     dataset_id, eval_split, box_format, template = DATASETS[args.dataset]
     train = load_dataset(dataset_id, split="train")
@@ -199,8 +205,13 @@ def main() -> None:
     queries = [class_name_to_query(n, template) for n in names]
 
     model = build_model(args)
-    if args.blur:  # pad_drop is left off to keep historical numbers comparable.
-        model.set_preprocessing(blur=args.blur)
+    if args.compile_fp16_accumulation:
+        model.vision_model.encoder.compile()
+        torch.backends.cuda.matmul.allow_fp16_accumulation = True
+    if args.blur or args.pad_drop:
+        model.set_preprocessing(blur=args.blur, pad_drop=args.pad_drop)
+        if args.tensorrt and args.pad_drop and hasattr(model, "prepare_trt_detector"):
+            model.prepare_trt_detector()
     print(f"OWLv2 {args.model_size}, tower: {'TensorRT' if args.tensorrt else 'torch'}, "
           f"GPU {torch.cuda.get_device_name(torch.device(args.device))}")
     ref = Flame(model, queries, batch_size=args.batch_size)
@@ -373,6 +384,8 @@ def main() -> None:
             return None if isinstance(value, float) and math.isnan(value) else value
 
         payload = {"model_size": args.model_size, "tensorrt": args.tensorrt, "seeds": args.seeds,
+                   "compile_fp16_accumulation": args.compile_fp16_accumulation,
+                   "pad_drop": args.pad_drop,
                    "support_images": args.support_images, "support_views": args.support_views,
                    "alphas": args.alphas, "tta": args.tta, "limit": args.limit, "wbf_iou": WBF_IOU,
                    "eval_seconds": elapsed, "stack": args.stack, "checkpoint": args.checkpoint,
