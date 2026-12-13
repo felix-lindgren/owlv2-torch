@@ -22,6 +22,7 @@ from OWLv2torch.torch_version.build_engine import build_detector_engine
 from OWLv2torch.torch_version.export import export_padding_free_detector
 from OWLv2torch.torch_version.owlv2 import OwlV2
 from OWLv2torch.torch_version.owlv2_tensorrt import PaddingFreeDetectorTRT
+from OWLv2torch.torch_version.trt_presets import ENGINE_PRESETS, preset_path, register_plugins, validate_preset
 from OWLv2torch.utils.tokenizer import tokenize
 
 CHECK_IMAGES = ["/mnt/datasets/coco/val2017/000000000139.jpg", "/mnt/datasets/coco/val2017/000000000785.jpg"]
@@ -87,22 +88,27 @@ def main():
     p.add_argument("--max-queries", type=int, default=1024)
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--model-type", default="base", choices=["base", "large"])
+    p.add_argument("--engine-preset", choices=ENGINE_PRESETS, default="default",
+                   help="Mixed presets use OWLv2 large, SM120 and batch one.")
     args = p.parse_args()
 
+    validate_preset(args.engine_preset, args.model_type)
+    register_plugins(args.engine_preset)
     model = OwlV2(args.model_type).eval()
     S, patch = model.image_size, model.patch_size
     if args.scorer is not None:
         model.load_token_scorer(args.scorer, keep=args.keep)
-    onnx_path, engine_path = args.out.with_suffix(".onnx"), args.out.with_suffix(".engine")
+    engine_path = preset_path(args.out.with_suffix(".engine"), args.engine_preset)
+    onnx_path = engine_path.with_suffix(".onnx")
     engine_path.parent.mkdir(parents=True, exist_ok=True)
     if args.rebuild or not engine_path.exists():
         start = time.time()
-        export_padding_free_detector(model, str(onnx_path), max_batch=args.max_batch)
+        export_padding_free_detector(model, str(onnx_path), max_batch=max(2, args.max_batch))
         print(f"exported {onnx_path} ({time.time() - start:.0f}s)")
         start = time.time()
         if build_detector_engine(str(onnx_path), str(engine_path), max_batch=args.max_batch,
                                  max_queries=args.max_queries, image_size=S, patch_size=patch,
-                                 opt_hw=(S, S)) is None:
+                                 opt_hw=(S, S), engine_preset=args.engine_preset) is None:
             raise SystemExit("engine build failed")
         print(f"built {engine_path} ({time.time() - start:.0f}s)")
 
@@ -114,8 +120,10 @@ def main():
         query_embeds = model.get_text_features(tokens, tokens == 0)
     check(model, engine, query_embeds)
     print("TensorRT latency, 80 queries:")
-    bench(engine, query_embeds.repeat(16, 1), [(b, 3, h, S) for b, h in ((1, S), (1, S * 3 // 4 // patch * patch),
-                                                                (1, S * 9 // 16 // patch * patch), (8, S), (8, S * 3 // 4 // patch * patch))])
+    shapes = [(1, 3, h, S) for h in (S, S * 3 // 4 // patch * patch, S * 9 // 16 // patch * patch)]
+    if engine.runner.max_shape("image")[0] >= 8:
+        shapes.extend([(8, 3, S, S), (8, 3, S * 3 // 4 // patch * patch, S)])
+    bench(engine, query_embeds.repeat(16, 1), shapes)
 
 
 if __name__ == "__main__":

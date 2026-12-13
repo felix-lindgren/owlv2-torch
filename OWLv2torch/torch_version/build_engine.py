@@ -90,9 +90,21 @@ def build_detector_engine(
     opt_queries: int = DEFAULT_OPT_QUERIES,
     max_queries: int = 1024,
     workspace_gb: int = DEFAULT_WORKSPACE_GB,
+    engine_preset: str = "default",
 ):
-    """Engine for ``export.export_padding_free_detector``: dynamic batch, query count and
-    image height/width (multiples of ``patch_size`` up to ``image_size``)."""
+    """Build a padding-free detector. Mixed presets use batch one and large FP16 exports."""
+    from OWLv2torch.torch_version.trt_presets import detector_graph, validate_preset
+
+    validate_preset(engine_preset, "large" if (image_size, patch_size) == (1008, 14) else "base")
+    if engine_preset != "default":
+        max_batch = 1
+    with detector_graph(onnx_file_path, engine_preset) as graph:
+        return _build_detector_graph(graph, engine_file_path, image_size, patch_size, opt_hw,
+                                     max_batch, opt_queries, max_queries, workspace_gb)
+
+
+def _build_detector_graph(onnx_file_path, engine_file_path, image_size, patch_size, opt_hw,
+                          max_batch, opt_queries, max_queries, workspace_gb):
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
     config = builder.create_builder_config()
@@ -177,9 +189,13 @@ def build_pruned_detector_engines(
 
 
 def _parse_args():
-    p = argparse.ArgumentParser(description="Build an OWLv2 TRT engine (vision tower or heads).")
-    p.add_argument("--onnx", default="owlv2_vis_base.onnx")
-    p.add_argument("--engine", default="owlv2_vis_base.engine")
+    from OWLv2torch.torch_version.trt_presets import ENGINE_PRESETS, preset_path
+
+    p = argparse.ArgumentParser(description="Build an OWLv2 TRT engine (tower, heads or large detector).")
+    p.add_argument("--onnx")
+    p.add_argument("--engine")
+    p.add_argument("--engine-preset", choices=ENGINE_PRESETS,
+                   help="Build a large padding-free detector from --onnx. Mixed presets use batch one.")
     p.add_argument("--min-batch", type=int, default=DEFAULT_MIN_BATCH)
     p.add_argument("--opt-batch", type=int, default=DEFAULT_OPT_BATCH)
     p.add_argument("--max-batch", type=int, default=DEFAULT_MAX_BATCH)
@@ -187,23 +203,34 @@ def _parse_args():
     p.add_argument("--opt-queries", type=int, default=DEFAULT_OPT_QUERIES)
     p.add_argument("--max-queries", type=int, default=DEFAULT_MAX_QUERIES)
     p.add_argument("--workspace-gb", type=int, default=DEFAULT_WORKSPACE_GB)
-    return p.parse_args()
+    args = p.parse_args()
+    if args.engine_preset:
+        if not args.onnx:
+            p.error("--engine-preset requires --onnx pointing to a large FP16 detector export")
+        if not args.engine:
+            from pathlib import Path
+            args.engine = str(preset_path(Path(args.onnx).with_suffix(".engine"), args.engine_preset))
+    else:
+        args.onnx = args.onnx or "owlv2_vis_base.onnx"
+        args.engine = args.engine or "owlv2_vis_base.engine"
+    return args
 
 
 if __name__ == "__main__":
     args = _parse_args()
-    engine = build_engine(
-        onnx_file_path=args.onnx,
-        engine_file_path=args.engine,
-        min_batch=args.min_batch,
-        opt_batch=args.opt_batch,
-        max_batch=args.max_batch,
-        min_queries=args.min_queries,
-        opt_queries=args.opt_queries,
-        max_queries=args.max_queries,
-        workspace_gb=args.workspace_gb,
-    )
+    options = dict(max_batch=args.max_batch, opt_queries=args.opt_queries,
+                   max_queries=args.max_queries, workspace_gb=args.workspace_gb)
+    if args.engine_preset:
+        engine = build_detector_engine(
+            args.onnx, args.engine, image_size=1008, patch_size=14, opt_hw=(1008, 1008),
+            engine_preset=args.engine_preset, **options,
+        )
+    else:
+        engine = build_engine(
+            args.onnx, args.engine, min_batch=args.min_batch, opt_batch=args.opt_batch,
+            min_queries=args.min_queries, **options,
+        )
     if engine:
         print(f"TensorRT engine has been created and saved to {args.engine}")
     else:
-        print("Failed to create TensorRT engine.")
+        raise SystemExit("Failed to create TensorRT engine.")

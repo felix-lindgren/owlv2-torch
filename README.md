@@ -211,6 +211,58 @@ TensorRT 11 takes layer precision from the ONNX graph, so fp16 is chosen at
 export time (`fp16=True`, the default). Engines and fp32 ONNX files made with
 TensorRT 10 must be deleted and rebuilt.
 
+### Detector speed presets for OWLv2 large
+
+Set `engine_preset` when constructing `OwlV2TRT` or calling
+`OwlV2TRT.from_checkpoint`. The default preserves existing engine behavior.
+For large on an RTX 5070 Ti, start with `balanced`.
+
+```python
+from OWLv2torch import OwlV2TRT
+
+model = OwlV2TRT(
+    model_type="large", output_dir="trt_engines", engine_preset="balanced"
+).cuda().eval()
+model.load_token_scorer()  # optional, loads or builds the 60% keep plan
+model.set_preprocessing(pad_drop=True)
+```
+
+The preset controls precision independently of pruning. Load the scorer first
+to avoid building an unused unpruned plan. Skip it for unpruned inference.
+Each preset and fixed keep has its own cache filename. Mixed presets use the
+combined detector for both square and cropped images. Use shared query embeddings
+with `forward_object_detection_from_embeddings` under `torch.inference_mode()`.
+
+Measured on the RTX 5070 Ti with the pretrained large model, padding drop,
+60% keep, batch 1 and 80 queries. Times include tower and heads at 756×1008.
+Accuracy uses COCO mini500 with multi-label scoring.
+
+| `engine_preset` | Attention | NVFP4 MLP blocks | ms/image | mAP |
+|---|---|---|---:|---:|
+| `default` | FP16 | none | 26.90 | 0.5081 |
+| `fp8` | FP8 | none | 23.61 | 0.5051 |
+| `balanced` | FP8 | 17–24 | 21.61 | 0.5019 |
+| `fast` | FP8 | all, with Hadamard rotations | 18.56 | 0.4887 |
+| `max` | FP8 | all | 16.85 | 0.4840 |
+
+Mixed presets keep attention block 23 in FP16. They require SM120, the native
+1008-pixel canvas, and Python plugins loaded by `OwlV2TRT` (tested with
+TensorRT 11.3, Triton 3.9 and CUDA PyTorch). Use one GPU per process. Larger
+batches fall back to PyTorch. Use `default` for base, threshold pruning, point
+slots, or standalone vision and heads engines.
+
+To build from an existing large FP16 padding-free detector ONNX, run
+
+```sh
+uv run python -m OWLv2torch.torch_version.build_engine \
+    --onnx trt_engines/owlv2_padfree_large_sm120_b8_k60_r16.onnx \
+    --engine-preset balanced
+```
+
+The CLI adds the preset suffix automatically unless you pass an exact
+`--engine` path. `tools/arch_speedup/export_pruned.py` also accepts
+`--engine-preset` for a fresh export.
+
 ### Few-shot refinement (FLAME)
 
 `Flame` implements [FLAME](https://arxiv.org/abs/2510.17670): zero-shot OWLv2

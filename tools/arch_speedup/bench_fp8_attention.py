@@ -13,73 +13,12 @@ from types import MethodType
 
 import torch
 import triton
-import triton.language as tl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from OWLv2torch import OwlV2
+from OWLv2torch.torch_version._triton_low_precision import _attention, pack
 from OWLv2torch.torch_version.owlv2_tensorrt import PaddingFreeDetectorTRT
 from tools.bench_trt_inference import profile_kernels
-
-
-# Pack head-major Q/K and transposed V in a single pass, zero padding the tail.
-# Small power-of-two scales preserve range for FP16 tensor core accumulators.
-@triton.jit
-def pack(X, Y, N, H: tl.constexpr, S):
-    b = tl.program_id(0)
-    h = tl.program_id(1)
-    i = b * 64 + tl.arange(0, 64)
-    j = tl.arange(0, 64)
-    for a in tl.static_range(3):
-        x = tl.load(
-            X + ((i[:, None] * 3 + a) * H + h) * 64 + j[None, :], i[:, None] < N, 0.0
-        )
-        dst = Y + ((a * H + h) * S * 64)
-        y = (x * 2.0).to(tl.float8e4nv)
-        if a == 2:
-            tl.store(dst + j[:, None] * S + i[None, :], tl.trans(y))
-        else:
-            tl.store(dst + i[:, None] * 64 + j[None, :], y)
-
-
-@triton.jit
-def _attention(
-    X,
-    O,
-    N,
-    H: tl.constexpr,
-    S,
-    M: tl.constexpr,
-    B: tl.constexpr,
-):
-    h = tl.program_id(1)
-    i = tl.program_id(0) * M + tl.arange(0, M)
-    j = tl.arange(0, 64)
-    k = tl.arange(0, B)
-    q = tl.load(X + (h * S + i[:, None]) * 64 + j[None, :])
-    m = tl.full((M,), -float("inf"), tl.float32)
-    denom = tl.full((M,), 0.0, tl.float32)
-    acc = tl.full((M, 64), 0.0, tl.float32)
-    for z in range(tl.cdiv(N, B)):
-        r = z * B + k
-        key = tl.load(X + ((H + h) * S + r[:, None]) * 64 + j[None, :])
-        val = tl.load(X + (2 * H + h) * S * 64 + j[None, :] * S + r[:, None])
-        score = tl.dot(q, tl.trans(key), out_dtype=tl.float16).to(tl.float32)
-        # Undo both input scales and divide by sqrt(64) before base-2 softmax.
-        score = tl.where(r[None, :] < N, score * (1.44269504 / 32.0), -float("inf"))
-        mx = tl.maximum(m, tl.max(score, 1))
-        alpha = tl.exp2(m - mx)
-        p = tl.exp2(score - mx[:, None])
-        denom = denom * alpha + tl.sum(p, 1)
-        # P is scaled by 16 and V by 2. Undo both after online normalization.
-        acc = acc * alpha[:, None] + tl.dot(
-            (p * 16.0).to(tl.float8e4nv), val, out_dtype=tl.float16
-        ).to(tl.float32)
-        m = mx
-    tl.store(
-        O + (i[:, None] * H + h) * 64 + j[None, :],
-        acc / (denom[:, None] * 32.0),
-        i[:, None] < N,
-    )
 
 
 def prepare(x):

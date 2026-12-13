@@ -34,6 +34,7 @@ import torch
 from PIL import Image
 
 from OWLv2torch.torch_version.owlv2 import OwlV2, select_tokens
+from OWLv2torch.torch_version.trt_presets import preset_path, register_plugins, validate_preset
 from EzLogger import Timer
 
 try:
@@ -227,6 +228,10 @@ class OwlV2TRT(OwlV2):
 
     :meth:`from_checkpoint` is the short way to a fine-tuned model: it keeps the
     checkpoint's engines in their own directory and builds the ones it needs.
+
+    The default engine_preset keeps the standard engines. For large on SM120,
+    "fp8", "balanced", "fast" and "max" select progressively faster batch-one
+    detector plans. These use the combined detector even for square inputs.
     """
 
     def __init__(
@@ -247,7 +252,12 @@ class OwlV2TRT(OwlV2):
         max_queries: int = 256,
         workspace_gb: int = 8,
         fp16: bool = True,
+        engine_preset: str = "default",
     ):
+        validate_preset(engine_preset, model_type, fp16)
+        if engine_preset != "default" and not trt_heads:
+            raise ValueError("Mixed TensorRT presets require the combined detector with trt_heads=True")
+        self._engine_preset = engine_preset
         self.output_dir = Path(output_dir)
         self.engine_path = self._artifact_path(
             engine_path, self.output_dir / f"owlv2_vis_{model_type}.engine"
@@ -269,6 +279,8 @@ class OwlV2TRT(OwlV2):
         # settings append their own suffix (see _detector_paths).
         stem = self.engine_path.stem
         stem = stem.replace("_vis_", "_padfree_", 1) if "_vis_" in stem else stem + "_padfree"
+        if engine_preset != "default" and engine_path is None:
+            stem += "_sm120"
         self.detector_engine_path = self._artifact_path(
             detector_engine_path, self.engine_path.with_name(stem + ".engine")
         )
@@ -286,6 +298,10 @@ class OwlV2TRT(OwlV2):
         self.trt = None
         self.trt_heads = None
         super().__init__(model_type=model_type)
+
+    @property
+    def engine_preset(self):
+        return self._engine_preset
 
     @staticmethod
     def _artifact_path(path: str | Path | None, default: Path) -> Path:
@@ -361,6 +377,9 @@ class OwlV2TRT(OwlV2):
     def _load_model(self, model_path):
         super()._load_model(model_path)
 
+        if self.engine_preset != "default":
+            # Wait for the scorer/checkpoint before choosing the detector plan.
+            return
         if self.build_missing:
             self._ensure_artifacts()
 
@@ -554,6 +573,11 @@ class OwlV2TRT(OwlV2):
         """
         prune = self._trt_prune()
         slots = self.point_slot_grid
+        if self.engine_preset != "default":
+            if self.image_size != 1008 or self.patch_size != 14:
+                raise ValueError("Mixed TensorRT presets require the native large 1008-pixel canvas")
+            if slots != 1 or (prune and (prune.get("threshold") is not None or prune.get("mode", "drop") != "drop")):
+                raise ValueError("Mixed TensorRT presets support no pruning or a fixed keep without point slots")
         if prune is None:
             return {} if slots == 1 else None
         if prune.get("mode", "drop") != "drop":
@@ -577,14 +601,14 @@ class OwlV2TRT(OwlV2):
     def _detector_engines(self, config) -> list[Path]:
         engine = self.detector_engine_path
         if not config:
-            return [engine]
+            return [preset_path(engine, self.engine_preset)]
         suffix = f"_b{config['after']}"
         if "keep" in config:
             suffix += f"_k{round(config['keep'] * 100)}"
         if config["registers"]:
             suffix += f"_r{config['registers']}"
         if not config.get("parts"):
-            return [engine.with_name(engine.stem + suffix + engine.suffix)]
+            return [preset_path(engine.with_name(engine.stem + suffix + engine.suffix), self.engine_preset)]
         if config["slots"] > 1:
             suffix += f"_s{config['slots']}"
         return [engine.with_name(f"{engine.stem}{suffix}_{part}{engine.suffix}") for part in ("front", "back")]
@@ -611,6 +635,7 @@ class OwlV2TRT(OwlV2):
 
     def _load_trt_detector(self, config, build: bool, _rebuilt: bool = False):
         engines = self._detector_engines(config)
+        register_plugins(self.engine_preset)
         if not all(path.exists() for path in engines) and build and self._can_build():
             self._build_trt_detector(config, engines)
         if not all(path.exists() for path in engines):
@@ -677,7 +702,9 @@ class OwlV2TRT(OwlV2):
                     self, str(onnx_paths[0]), str(onnx_paths[1]), fp16=self.fp16, max_batch=kwargs["max_batch"]
                 )
             else:
-                export_padding_free_detector(self, str(onnx_paths[0]), fp16=self.fp16, max_batch=kwargs["max_batch"])
+                # The ONNX exporter traces a dynamic batch using a two-image example.
+                export_padding_free_detector(self, str(onnx_paths[0]), fp16=self.fp16,
+                                             max_batch=max(2, kwargs["max_batch"]))
         print(f"Building OWLv2 {what} TensorRT engine to {engines[0].parent}")
         if config.get("parts"):
             prune = self._trt_prune()
@@ -687,13 +714,16 @@ class OwlV2TRT(OwlV2):
                 opt_keep=prune["keep"] if prune.get("threshold") is None else 0.25, **shared,
             )
         else:
-            build_detector_engine(
+            engine = build_detector_engine(
                 onnx_file_path=str(onnx_paths[0]), engine_file_path=str(engines[0]),
-                image_size=S, patch_size=self.patch_size, opt_hw=(S, S), **shared,
+                image_size=S, patch_size=self.patch_size, opt_hw=(S, S),
+                engine_preset=self.engine_preset, **shared,
             )
+            if engine is None and self.engine_preset != "default":
+                raise RuntimeError(f"Failed to build {engines[0]}")
         if all(path.exists() for path in engines):
             engines[-1].with_name(engines[-1].name + ".json").write_text(
-                json.dumps({"fingerprint": self._detector_fingerprint(config)})
+                json.dumps({"fingerprint": self._detector_fingerprint(config), "engine_preset": self.engine_preset})
             )
 
     def prepare_trt_detector(self, rebuild: bool = False):
@@ -721,6 +751,8 @@ class OwlV2TRT(OwlV2):
 
     def _needs_trt_detector(self, pixel_values) -> bool:
         """The fixed-size engines cannot serve this input or this tower."""
+        if self.engine_preset != "default":
+            return True
         cropped = tuple(pixel_values.shape[-2:]) != (self.image_size, self.image_size)
         no_square_engines = self.preprocess_pad_drop and (self.trt is None or self.trt_heads is None)
         return cropped or self._trt_prune() is not None or no_square_engines
@@ -731,9 +763,17 @@ class OwlV2TRT(OwlV2):
         config = self._detector_config()
         if config is None or not (TRT_AVAILABLE and torch.cuda.is_available()):
             return None
+        if self.engine_preset != "default":
+            rows, cols = (side // self.patch_size for side in pixel_values.shape[-2:])
+            if rows * cols < config.get("registers", 0):
+                raise ValueError("Too few patches for the token scorer's registers. Increase long_side or disable pruning.")
+            if pixel_values.shape[0] != 1:
+                return None
         key = json.dumps(config, sort_keys=True)
         if key not in self._trt_detectors:
-            self._trt_detectors[key] = self._load_trt_detector(config, build=False)
+            self._trt_detectors[key] = self._load_trt_detector(
+                config, build=self.engine_preset != "default" and self.build_missing
+            )
         detector = self._trt_detectors[key]
         usable = (
             detector is not None
@@ -860,7 +900,7 @@ class OwlV2TRT(OwlV2):
 
     def prepare_trt(self):
         """Build (if allowed) and load the engines the current configuration runs on."""
-        if self._trt_prune() is not None or self.preprocess_pad_drop:
+        if self.engine_preset != "default" or self._trt_prune() is not None or self.preprocess_pad_drop:
             self.prepare_trt_detector()
             return self
         if self.build_missing:
